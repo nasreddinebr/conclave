@@ -62,7 +62,7 @@ async def three_agent_flow(home: str) -> None:
         check("chief sees all nine tools", len(tools) == 9, tools)
 
         ok, job = await call(chief, "delegate_task", from_agent_id="architecte", target_agent_id="dev",
-                             task_description="Write the parser")
+                             task_description="Write the parser", context="Reviewer: also check the docstring.")
         check("delegate returns at once, reviewer defaults to leadtech",
               ok and job["status"] == "pending" and job["reviewer"] == "leadtech", job)
         jid = job["job_id"]
@@ -83,6 +83,7 @@ async def three_agent_flow(home: str) -> None:
 
         ok, w = await call(lead, "wait_for_work", agent_id="leadtech", timeout_seconds=5)
         check("reviewer woken with review_request", ok and "review_request" in types(w), w)
+        check("the reviewer gets the job's context", any("also check the docstring" in e["content"] for e in w["events"]), w)
         ok, err = await call(dev, "update_task", agent_id="dev", job_id=jid, action="approve")
         check("assignee cannot approve own work", not ok and "Only the reviewer" in err, err)
 

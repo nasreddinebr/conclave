@@ -446,7 +446,9 @@ def _notify(conn: sqlite3.Connection, me: str, job: dict[str, Any], action: str,
             me,
             reviewer,
             "review_request",
-            f"Job {jid} from {assignee} is ready for your review.\n\nTask:\n{job['description']}\n\nResult:\n{note}\n\n"
+            f"Job {jid} from {assignee} is ready for your review.\n\nTask:\n{job['description']}\n\n"
+            + (f"Context:\n{job['context']}\n\n" if job["context"] else "")
+            + f"Result:\n{note}\n\n"
             "Check it, then call update_task with action approve, or reject with a note saying what to fix.",
         )
     elif action == "fail":
@@ -513,11 +515,11 @@ def _open_work(conn: sqlite3.Connection, me: str) -> dict[str, list[dict[str, An
 
     return {
         "jobs_to_do": q(
-            "SELECT id, delegator, reviewer, status, rejections, feedback, description FROM jobs "
+            "SELECT id, delegator, reviewer, status, rejections, feedback, description, context FROM jobs "
             "WHERE assignee = ? AND status IN ('pending', 'in_progress') ORDER BY created_at"
         ),
         "jobs_to_review": q(
-            "SELECT id, assignee, result, description FROM jobs "
+            "SELECT id, assignee, result, description, context FROM jobs "
             "WHERE reviewer = ? AND status = 'in_review' ORDER BY created_at"
         ),
         "jobs_delegated_open": q(
