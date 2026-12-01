@@ -1,7 +1,8 @@
 import type { Plugin } from "@opencode-ai/plugin"
+import { relative, resolve, basename, isAbsolute } from "node:path"
 
 // Wakes this OpenCode session whenever Conclave has events for CONCLAVE_AGENT_ID.
-// All waiting logic lives in `server.py wait`; this file only glues it to the session.
+// All waiting logic lives in `conclave wait`; this file only glues it to the session.
 export const Conclave: Plugin = async ({ client, directory }) => {
   const agent = process.env.CONCLAVE_AGENT_ID
   type Variant = "info" | "success" | "warning" | "error"
@@ -28,13 +29,13 @@ export const Conclave: Plugin = async ({ client, directory }) => {
     }
   }
 
-  // `server.py init` writes these into opencode.json; environment variables override them.
+  // `conclave init` writes these into opencode.json; environment variables override them.
   const configured = await readConclaveConfig(directory)
   const python = process.env.CONCLAVE_PYTHON ?? configured.python
   const server = process.env.CONCLAVE_SERVER ?? configured.server
   const home = process.env.CONCLAVE_HOME ?? configured.home
   if (!python || !server || !home) {
-    notify("error", `No "conclave" entry in ${directory}/opencode.json. Run: python <conclave>/server.py init --client opencode --agent ${agent}`, 30000)
+    notify("error", `No "conclave" entry in ${directory}/opencode.json. Run: conclave init --client opencode --agent ${agent}`, 30000)
     return {}
   }
   const env = { ...process.env, CONCLAVE_HOME: home }
@@ -75,6 +76,17 @@ export const Conclave: Plugin = async ({ client, directory }) => {
   }
 
   return {
+    // Reports go through write_shared_workspace, never the client's own file tools (same rule as `conclave guard`).
+    "tool.execute.before": async (input, output) => {
+      if (!WRITE_TOOLS.has(input.tool)) return
+      for (const target of writtenPaths(output.args)) {
+        const reason = guardReason(resolve(directory, target), resolve(home))
+        if (reason) {
+          log("warn", `blocked ${input.tool} on ${target}`)
+          throw new Error(reason)
+        }
+      }
+    },
     event: async ({ event }) => {
       if (event.type !== "session.idle" || waiting) return
       const sessionID = event.properties.sessionID
@@ -97,6 +109,27 @@ export const Conclave: Plugin = async ({ client, directory }) => {
       if (!waiting) void listen(input.sessionID)
     },
   }
+}
+
+const WRITE_TOOLS = new Set(["write", "edit", "multiedit", "patch", "apply_patch"])
+
+function writtenPaths(args: any): string[] {
+  const paths = typeof args?.filePath === "string" ? [args.filePath] : []
+  if (typeof args?.patchText === "string") {
+    for (const m of args.patchText.matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm)) paths.push(m[1].trim())
+  }
+  return paths
+}
+
+function guardReason(path: string, home: string): string | null {
+  const inside = relative(home, path)
+  if (inside === "" || (!inside.startsWith("..") && !isAbsolute(inside))) {
+    return `${path} is Conclave's data, written only by the server.`
+  }
+  if (/^workspace_[a-z][a-z0-9_-]{0,31}\.md$/.test(basename(path))) {
+    return `Do not write ${basename(path)} with a file tool. Call the conclave tool write_shared_workspace instead.`
+  }
+  return null
 }
 
 function describe(value: unknown): string {

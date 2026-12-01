@@ -10,6 +10,17 @@
           }
         ]
       }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "CONCLAVE_HOME=/abs/path/conclave_data /abs/path/conclave/.venv/bin/python /abs/path/conclave/server.py guard"
+          }
+        ]
+      }
     ]
   }
 }

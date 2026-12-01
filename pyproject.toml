@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "conclave-mcp"
+version = "0.2.0"
+description = "An MCP server that turns AI agents on different clients into one autonomous team."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = ["mcp[cli]>=1.30,<2"]
+
+[project.optional-dependencies]
+dev = ["ruff", "mypy"]
+
+[project.scripts]
+conclave = "conclave.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/conclave"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "N"]
+
+[tool.mypy]
+strict = true

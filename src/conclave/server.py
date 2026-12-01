@@ -125,7 +125,11 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, type TEXT NOT NULL,
     content TEXT NOT NULL, wakes INTEGER NOT NULL, created_at TEXT NOT NULL, read INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL, author TEXT NOT NULL, action TEXT NOT NULL,
+    note TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS notes_job ON notes (job_id, id);
 CREATE INDEX IF NOT EXISTS messages_inbox ON messages (recipient, read);
 CREATE INDEX IF NOT EXISTS jobs_assignee ON jobs (assignee, status);
 """
@@ -372,12 +376,18 @@ def delegate_task(
 
 @tool
 def check_task_status(job_id: JobId) -> dict[str, Any]:
-    """Return a job: status, assignee, reviewer, result, reviewer feedback and rejection count."""
+    """Return a job: status, assignee, reviewer, latest result and feedback, rejection count, and its history.
+
+    history lists every submit, fail, approve and reject note in order, so earlier review rounds are kept.
+    """
     with _db() as conn:
         row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        history = conn.execute(
+            "SELECT author, action, note, created_at FROM notes WHERE job_id = ? ORDER BY id", (job_id,)
+        ).fetchall()
     if row is None:
         raise ConclaveError(f"No job {job_id}.")
-    return dict(row)
+    return {**dict(row), "history": [dict(h) for h in history]}
 
 
 @tool
@@ -416,6 +426,11 @@ def update_task(agent_id: AgentId, job_id: JobId, action: Action, note: str = ""
             f"UPDATE jobs SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
             (*fields.values(), job_id),
         )
+        if rule.needs_note:
+            conn.execute(
+                "INSERT INTO notes (job_id, author, action, note, created_at) VALUES (?, ?, ?, ?, ?)",
+                (job_id, me, action, note, fields["updated_at"]),
+            )
         _notify(conn, me, dict(job), action, status, note)
         _render_board(conn)
     return {"job_id": job_id, "status": status, "rejections": rejections}
@@ -679,6 +694,31 @@ def format_prompt(me: str, events: list[dict[str, Any]], sleep: str = "call wait
 
 
 EXIT = {"events": 0, "idle": 3}
+REPORT_FILE = re.compile(r"^workspace_[a-z][a-z0-9_-]{0,31}\.md$")
+
+
+def _guard_reason(path: Path) -> str | None:
+    """Why a client's own file tool must not write `path`, or None when it may."""
+    if path.is_relative_to(HOME):
+        return f"{path} is Conclave's data, written only by the server."
+    if REPORT_FILE.fullmatch(path.name):
+        return f"Do not write {path.name} with a file tool. Call the conclave tool write_shared_workspace instead."
+    return None
+
+
+def _cli_guard(args: argparse.Namespace) -> int:
+    """Claude Code PreToolUse hook: exit 2 blocks the write and shows the reason to the model."""
+    event = json.load(sys.stdin)
+    tool_input = event.get("tool_input", {})
+    target = tool_input.get("file_path") or tool_input.get("notebook_path")
+    if not target:
+        return 0
+    reason = _guard_reason((Path(event.get("cwd", ".")) / target).resolve())
+    if reason is None:
+        return 0
+    log.warning("blocked a file write", extra={"ctx": {"tool": event.get("tool_name"), "path": target}})
+    print(reason, file=sys.stderr)
+    return 2
 
 
 def _cli_wait(args: argparse.Namespace) -> int:
@@ -754,10 +794,12 @@ def _install_opencode(project: Path, agent: str, role: str) -> list[str]:
     link = project / ".opencode" / "plugin" / "conclave.ts"
     link.parent.mkdir(parents=True, exist_ok=True)
     target = ADAPTERS / "opencode" / "conclave.ts"
-    if link.is_symlink() or link.exists():
-        if link.resolve() != target:
-            raise ConclaveError(f"{link} already exists and is not Conclave's plugin. Move it away, then run init.")
-    else:
+    stale = link.is_symlink() and (not link.exists() or link.resolve().name == target.name)
+    if stale:
+        link.unlink()
+    elif link.exists() and link.resolve() != target:
+        raise ConclaveError(f"{link} already exists and is not Conclave's plugin. Move it away, then run init.")
+    if not link.exists():
         link.symlink_to(target)
     return [str(config), f"{link} -> {target}"]
 
@@ -776,17 +818,33 @@ def _install_claude_code(project: Path, agent: str, role: str) -> list[str]:
         f"CONCLAVE_HOME={shlex.quote(str(HOME))} {shlex.quote(sys.executable)} {shlex.quote(str(SERVER_PATH))} "
         f"wait --agent {agent}{busy} --format claude-hook"
     )
+    wait_limit = TEAM.idle_timeout_minutes * 60 + 60
     settings_path = project / ".claude" / "settings.local.json"
     settings = _read_json(settings_path)
-    stop = settings.setdefault("hooks", {}).setdefault("Stop", [])
-    stop[:] = [
-        g
-        for g in stop
-        if not any("server.py" in h.get("command", "") and " wait " in h.get("command", "") for h in g.get("hooks", []))
-    ]
-    stop.append({"hooks": [{"type": "command", "command": command, "timeout": TEAM.idle_timeout_minutes * 60 + 60}]})
+    guard = (
+        f"CONCLAVE_HOME={shlex.quote(str(HOME))} {shlex.quote(sys.executable)} {shlex.quote(str(SERVER_PATH))} guard"
+    )
+    hooks = settings.setdefault("hooks", {})
+    _replace_hook(hooks, "Stop", " wait ", {"hooks": [{"type": "command", "command": command, "timeout": wait_limit}]})
+    _replace_hook(
+        hooks,
+        "PreToolUse",
+        " guard",
+        {"matcher": "Write|Edit|MultiEdit|NotebookEdit", "hooks": [{"type": "command", "command": guard}]},
+    )
     _write_json(settings_path, settings)
     return [str(mcp_json), str(settings_path)]
+
+
+def _replace_hook(hooks: dict[str, Any], event: str, marker: str, group: dict[str, Any]) -> None:
+    """Swap Conclave's hook group for `event`, keeping every other hook."""
+    groups = hooks.setdefault(event, [])
+    groups[:] = [
+        g
+        for g in groups
+        if not any("server.py" in h.get("command", "") and marker in h.get("command", "") for h in g.get("hooks", []))
+    ]
+    groups.append(group)
 
 
 INSTALLERS: dict[str, Callable[[Path, str, str], list[str]]] = {
@@ -813,7 +871,7 @@ def _cli_init(args: argparse.Namespace) -> int:
     print(f"\nStart the agent from {project}:\n  {LAUNCH[args.client].format(agent=agent)}")
     print(
         f"Then give it the {'chief' if role == 'chief' else 'worker or reviewer'} prompt "
-        f"from {SERVER_PATH.parent / 'README.md'}."
+        "from the 'Agent prompts' section of Conclave's README."
     )
     return 0
 
@@ -833,6 +891,7 @@ def main() -> None:
     wait.add_argument("--format", choices=["json", "prompt", "claude-hook"], default="json")
     wait.add_argument("--only-if-busy", action="store_true", help="Return at once unless the agent awaits something.")
     wait.add_argument("--parent", type=int, help="Stop without consuming events once this process is gone.")
+    sub.add_parser("guard", help="Claude Code PreToolUse hook: block file-tool writes to Conclave files.")
     init = sub.add_parser(
         "init", help="Set up a client for one agent in a project. Uses CONCLAVE_HOME for shared data."
     )
@@ -842,7 +901,7 @@ def main() -> None:
     init.add_argument("--project", default=".", help="Project folder to configure. Defaults to the current folder.")
     args = parser.parse_args()
     _init_storage()
-    commands = {"wait": _cli_wait, "init": _cli_init}
+    commands = {"wait": _cli_wait, "init": _cli_init, "guard": _cli_guard}
     if args.command in commands:
         try:
             raise SystemExit(commands[args.command](args))

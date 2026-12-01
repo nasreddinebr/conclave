@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,7 +16,7 @@ from typing import Any
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-SERVER = Path(__file__).with_name("server.py")
+SERVER = Path(__file__).parent / "src" / "conclave" / "server.py"
 
 
 async def connect(stack: AsyncExitStack, home: str, agent: str, **extra: str) -> ClientSession:
@@ -96,6 +97,11 @@ async def three_agent_flow(home: str) -> None:
         check("approve needs a note saying what was checked", not ok and "what you checked" in err, err)
         ok, r = await call(lead, "update_task", agent_id="leadtech", job_id=jid, action="approve", note="ran tests: OK")
         check("approve", ok and r["status"] == "approved", r)
+        ok, s = await call(chief, "check_task_status", job_id=jid)
+        rounds = [(h["author"], h["action"], h["note"]) for h in s["history"]]
+        check("job keeps every review round, not only the last feedback", rounds == [
+            ("dev", "submit", "parser.py done"), ("leadtech", "reject", "add tests"),
+            ("dev", "submit", "tests added"), ("leadtech", "approve", "ran tests: OK")], rounds)
         ok, w = await call(chief, "wait_for_work", agent_id="architecte", timeout_seconds=5)
         check("chief woken by approval", ok and "approved" in types(w) and any("approved" in e["content"] for e in w["events"]), w)
         ok, w = await call(dev, "wait_for_work", agent_id="dev", timeout_seconds=2)
@@ -256,6 +262,10 @@ def init_flow(root: Path) -> None:
     link = project / ".opencode" / "plugin" / "conclave.ts"
     plugin = SERVER.resolve().parent / "adapters" / "opencode" / "conclave.ts"
     check("init opencode links the plugin", link.is_symlink() and link.resolve() == plugin, link)
+    link.unlink()
+    link.symlink_to(project / "old-checkout" / "adapters" / "opencode" / "conclave.ts")
+    r = init("--client", "opencode", "--agent", "dev")
+    check("init relinks a plugin left broken by a move", r.returncode == 0 and link.resolve() == plugin, r.stderr)
     check("init prints how to start the agent", "CONCLAVE_AGENT_ID=dev opencode" in r.stdout, r.stdout)
     before = (project / "opencode.json").read_text()
     r = init("--client", "opencode", "--agent", "dev")
@@ -276,6 +286,15 @@ def init_flow(root: Path) -> None:
     hooks = [h["command"] for g in settings["hooks"]["Stop"] for h in g["hooks"]]
     check("re-init replaces the hook, a reviewer always listens", len(hooks) == 1 and "--only-if-busy" not in hooks[0]
           and "--agent leadtech" in hooks[0], hooks)
+    guards = [h["command"] for g in settings["hooks"]["PreToolUse"] for h in g["hooks"]]
+    check("init claude-code installs one write guard, also after re-init", len(guards) == 1, guards)
+    for target, code in (("workspace_dev.md", 2), (str(home / "workspace" / "x.md"), 2), ("src/app.py", 0)):
+        event = json.dumps({"tool_name": "Write", "cwd": str(project), "tool_input": {"file_path": target}})
+        ran = subprocess.run(["sh", "-c", guards[0]], input=event, capture_output=True, text=True, timeout=20)
+        check(f"claude guard {'blocks' if code else 'allows'} {Path(target).name}", ran.returncode == code, ran)
+    check("blocked write tells the model what to use", "write_shared_workspace" in subprocess.run(
+        ["sh", "-c", guards[0]], capture_output=True, text=True, timeout=20,
+        input=json.dumps({"cwd": str(project), "tool_input": {"file_path": "workspace_dev.md"}})).stderr)
 
     r = init("--client", "opencode", "--agent", "qa")
     check("unknown agent without --role is refused with a hint", r.returncode == 1 and "--role" in r.stderr, r.stderr)
@@ -286,11 +305,49 @@ def init_flow(root: Path) -> None:
     check("a conflicting --role is refused", r.returncode == 1 and "already a worker" in r.stderr, r.stderr)
 
 
+PLUGIN_HARNESS = """
+const { Conclave } = await import(process.argv[1])
+const noop = async () => ({})
+const hooks = await Conclave({ client: { app: { log: noop }, tui: { showToast: noop }, session: {} }, directory: "/p" })
+const out = []
+for (const [tool, args] of JSON.parse(process.argv[2])) {
+  try { await hooks["tool.execute.before"]({ tool, sessionID: "s", callID: "c" }, { args }); out.push("allowed") }
+  catch (e) { out.push(e.message) }
+}
+console.log(JSON.stringify(out))
+"""
+
+
+def plugin_guard() -> None:
+    if shutil.which("node") is None:
+        print("SKIP  OpenCode plugin guard: node is not installed")
+        return
+    cases = [
+        ("write", {"filePath": "workspace_dev.md"}, "write_shared_workspace"),
+        ("edit", {"filePath": "/p/data/workspace/board.md"}, "written only by the server"),
+        ("apply_patch", {"patchText": "*** Begin Patch\n*** Add File: notes/workspace_qa.md\n+x\n*** End Patch"},
+         "write_shared_workspace"),
+        ("write", {"filePath": "src/app.py"}, "allowed"),
+        ("read", {"filePath": "workspace_dev.md"}, "allowed"),
+        ("write", {"filePath": "/p/data2/a.md"}, "allowed"),
+    ]
+    env = {**os.environ, "CONCLAVE_AGENT_ID": "dev", "CONCLAVE_PYTHON": "x", "CONCLAVE_SERVER": "y",
+           "CONCLAVE_HOME": "/p/data"}
+    plugin = str(SERVER.parent / "adapters" / "opencode" / "conclave.ts")
+    ran = subprocess.run(["node", "--input-type=module", "-e", PLUGIN_HARNESS, plugin,
+                          json.dumps([[t, a] for t, a, _ in cases])], capture_output=True, text=True, timeout=20, env=env)
+    results = json.loads(ran.stdout) if ran.returncode == 0 else []
+    check("plugin harness runs under node", len(results) == len(cases), ran.stderr)
+    for (tool, args, want), got in zip(cases, results, strict=True):
+        check(f"opencode guard on {tool} {next(iter(args.values()))[:40]!r}: {want}", want in got, got)
+
+
 async def main() -> None:
     root = Path(tempfile.mkdtemp(prefix="conclave-verify-"))
     homes = [str(root / n) for n in ("three", "two", "bad")]
     (root / "init").mkdir()
     init_flow(root / "init")
+    plugin_guard()
     for h in homes:
         Path(h).mkdir()
     await three_agent_flow(homes[0])

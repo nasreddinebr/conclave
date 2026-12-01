@@ -67,7 +67,7 @@ Every event is an inbox message. Some wake the agent, and some are quiet. Quiet 
 | Tool | Purpose |
 | --- | --- |
 | `delegate_task(from_agent_id, target_agent_id, task_description, context, reviewer_agent_id)` | Queue a job. Returns `job_id` and the chosen reviewer immediately. |
-| `check_task_status(job_id)` | Full job record: status, result, feedback, rejections. |
+| `check_task_status(job_id)` | Full job record: status, latest result and feedback, rejections, and `history`, every submit, fail, approve and reject note in order. |
 | `update_task(agent_id, job_id, action, note)` | Move a job through the lifecycle above. |
 | `send_message(from_agent_id, target_agent_id, message_type, content)` | `question`, `review_request`, `contradiction` or `info`. Wakes the recipient. |
 | `read_inbox(my_agent_id)` | Unread messages, your open work (to do, to review, delegated) and the team roster. |
@@ -80,18 +80,28 @@ Every event is an inbox message. Some wake the agent, and some are quiet. Quiet 
 
 ## Installation
 
-Python 3.11 or newer.
+Python 3.11 or newer. Install the `conclave` command with [pipx](https://pipx.pypa.io) or [uv](https://docs.astral.sh/uv/):
 
 ```bash
-cd conclave
+pipx install git+https://github.com/nasreddinebr/conclave
+# or
+uv tool install git+https://github.com/nasreddinebr/conclave
+```
+
+Don't run it with `uvx`. `init` writes the absolute path of the installed server into your client's config, and `uvx` installs into a cache that can be cleaned up.
+
+The package depends on `mcp<2`, because MCP SDK 2.x renamed FastMCP to `MCPServer`.
+
+### For development
+
+```bash
+git clone https://github.com/nasreddinebr/conclave && cd conclave
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-.venv/bin/python verify.py      # 61 end-to-end checks across real server processes
+.venv/bin/pip install -e '.[dev]'
+.venv/bin/python verify.py      # end-to-end checks across real server processes
 ```
 
 If `.venv/bin/pip` does not exist (`No such file or directory`), the venv was created without pip. On Debian and Ubuntu this happens when `python3.X-venv` is missing. Running `python3 -m venv .venv` again does not add pip to an existing venv. Install the package (`sudo apt install python3.13-venv`), then run `rm -rf .venv` and repeat the steps above.
-
-`requirements.txt` pins `mcp<2`, because MCP SDK 2.x renamed FastMCP to `MCPServer`.
 
 ## Configuring the team
 
@@ -136,7 +146,7 @@ MCP only works in one direction. A server can't wake up a client. Conclave solve
 - as the MCP tool `wait_for_work`, which works in every client;
 - as a command, which adapters call:
   ```bash
-  python server.py wait --agent dev [--timeout SECONDS] [--format json|prompt|claude-hook] [--only-if-busy]
+  conclave wait --agent dev [--timeout SECONDS] [--format json|prompt|claude-hook] [--only-if-busy]
   ```
   The exit code is `0` when there are events (printed on stdout) and `3` on idle timeout.
 
@@ -144,31 +154,32 @@ MCP only works in one direction. A server can't wake up a client. Conclave solve
 
 | Client | How it wakes up | Files |
 | --- | --- | --- |
-| OpenCode | Plugin. Puts the agent to sleep (`session.abort`) when `wait_for_work` answers idle, listens while the session is idle, and injects events with `session.promptAsync`. | `adapters/opencode/conclave.ts` |
-| Claude Code | `Stop` hook. When the agent is waiting on someone, the hook waits too and returns `decision: block` with the events, so the agent continues. When nothing is in flight, it lets the agent stop immediately. | `adapters/claude-code/settings.json` |
+| OpenCode | Plugin. Puts the agent to sleep (`session.abort`) when `wait_for_work` answers idle, listens while the session is idle, and injects events with `session.promptAsync`. | `src/conclave/adapters/opencode/conclave.ts` |
+| Claude Code | `Stop` hook. When the agent is waiting on someone, the hook waits too and returns `decision: block` with the events, so the agent continues. When nothing is in flight, it lets the agent stop immediately. | `src/conclave/adapters/claude-code/settings.json` |
 | Any other MCP client | No adapter. Leave `CONCLAVE_WAIT_TOOL` at `block`. The prompt asks the agent to call `wait_for_work` in a loop. This costs a model turn on each timeout and relies on the model to keep looping. | none |
 
-To support a new client, write an adapter that runs `server.py wait --agent <name> --format prompt` when the session goes idle, and sends stdout back into the session when the exit code is 0.
+To support a new client, write an adapter that runs `conclave wait --agent <name> --format prompt` when the session goes idle, and sends stdout back into the session when the exit code is 0.
 
 ### Setting up a project: `init`
 
-Run `init` once per agent, from your project folder, with the venv's Python. Every agent of a team must use the same `CONCLAVE_HOME`.
+Run `init` once per agent, from your project folder. Every agent of a team must use the same `CONCLAVE_HOME`.
 
 ```bash
 cd /path/to/your/project
 export CONCLAVE_HOME=$PWD/conclave_data
 
-/abs/path/conclave/.venv/bin/python /abs/path/conclave/server.py init --client claude-code --agent architecte
-/abs/path/conclave/.venv/bin/python /abs/path/conclave/server.py init --client opencode --agent dev
-/abs/path/conclave/.venv/bin/python /abs/path/conclave/server.py init --client opencode --agent qa --role reviewer
+conclave init --client claude-code --agent architecte
+conclave init --client opencode --agent dev
+conclave init --client opencode --agent qa --role reviewer
 ```
 
 What it does:
 - **`team.json`.** It creates the default team if there is none. The agent must already be in it, unless `--role` is given, in which case it is added.
 - **`--client opencode`.** It adds a `conclave` entry to `opencode.json` and links the plugin into `.opencode/plugin/conclave.ts`. One `opencode.json` serves every OpenCode agent of the project, because the agent's name comes from `CONCLAVE_AGENT_ID` at launch.
-- **`--client claude-code`.** It adds a `conclave` entry to `.mcp.json`, bound to this agent, and the `Stop` hook to `.claude/settings.local.json`. A chief's hook only waits while it has work in flight. A worker's or reviewer's hook always waits for work.
+- **`--client claude-code`.** It adds a `conclave` entry to `.mcp.json`, bound to this agent, and two hooks to `.claude/settings.local.json`. The `Stop` hook wakes the agent: a chief's hook only waits while it has work in flight, and a worker's or reviewer's hook always waits for work. The `PreToolUse` hook runs `conclave guard` (see [Security](#security)).
 - **Your other settings are kept.** Other MCP servers, permissions and hooks stay as they were. Running `init` again converges to the same files. If a file is not valid JSON, `init` stops and says which one.
 - **It prints the command to start the agent.**
+- **The paths are absolute.** After moving or reinstalling Conclave, run `init` again. It replaces a plugin link left broken by the move.
 
 Start each agent from the project folder:
 
@@ -193,7 +204,7 @@ With Claude Code, the session looks busy while the hook waits. Press Esc to take
   "mcp": {
     "conclave": {
       "type": "local",
-      "command": ["/abs/path/conclave/.venv/bin/python", "/abs/path/conclave/server.py"],
+      "command": ["/abs/path/to/python", "/abs/path/to/site-packages/conclave/server.py"],
       "enabled": true,
       "environment": {
         "CONCLAVE_HOME": "/abs/path/conclave_data",
@@ -205,7 +216,7 @@ With Claude Code, the session looks busy while the hook waits. Press Esc to take
 }
 ```
 
-plus a link `.opencode/plugin/conclave.ts` to `adapters/opencode/conclave.ts`.
+plus a link `.opencode/plugin/conclave.ts` to the installed `conclave/adapters/opencode/conclave.ts`.
 
 `.mcp.json`:
 
@@ -213,15 +224,15 @@ plus a link `.opencode/plugin/conclave.ts` to `adapters/opencode/conclave.ts`.
 {
   "mcpServers": {
     "conclave": {
-      "command": "/abs/path/conclave/.venv/bin/python",
-      "args": ["/abs/path/conclave/server.py"],
+      "command": "/abs/path/to/python",
+      "args": ["/abs/path/to/site-packages/conclave/server.py"],
       "env": { "CONCLAVE_HOME": "/abs/path/conclave_data", "CONCLAVE_AGENT_ID": "architecte", "CONCLAVE_WAIT_TOOL": "instant" }
     }
   }
 }
 ```
 
-plus the hook from `adapters/claude-code/settings.json` in `.claude/settings.local.json`. The hook timeout must be longer than `idle_timeout_minutes`.
+plus the hooks from `src/conclave/adapters/claude-code/settings.json` in `.claude/settings.local.json`. The `Stop` hook timeout must be longer than `idle_timeout_minutes`.
 
 ### Claude Desktop and others
 
@@ -289,6 +300,7 @@ Conclave handles this in five ways. The first two are structural and do not depe
 - **Strict input validation.** Agent names, job ids, actions, message types and file names all follow strict patterns. Text is capped at 200,000 characters. `team.json` is validated at startup.
 - **No path traversal.** File names must be bare `*.md` names that resolve directly inside `workspace/`.
 - **One writer per file.** An agent may only write its own `workspace_<name>.md`, and `board.md` is written only by the server. Writes are atomic (a temp file, then a rename).
+- **Reports stay inside Conclave.** In a live test, a small model wrote its `workspace_dev.md` with its own file tool, once in the project root and once straight into `CONCLAVE_HOME/workspace/`. Nobody was notified. The adapters now refuse such writes and tell the model to call `write_shared_workspace`. This covers any path inside `CONCLAVE_HOME` and any file named `workspace_<name>.md`. The OpenCode plugin checks `write`, `edit`, `multiedit`, `patch` and `apply_patch` in `tool.execute.before`. Claude Code runs `conclave guard` as a `PreToolUse` hook on `Write`, `Edit`, `MultiEdit` and `NotebookEdit`. Shell commands are not checked.
 - **Lifecycle enforcement.** Only the assignee can start, submit or fail a job, and only its reviewer can approve or reject it. An assignee can never review its own work. Only the chief can close the project.
 - **No string-built SQL from inputs.** Every value is a bound parameter.
 - **Known limit.** MCP does not authenticate callers. `CONCLAVE_AGENT_ID` binds each process to one agent, which is enough for agents on one machine. Untrusted agents need real authentication in front of the server.
