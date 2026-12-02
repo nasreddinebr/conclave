@@ -66,11 +66,11 @@ Every event is an inbox message. Some wake the agent, and some are quiet. Quiet 
 
 | Tool | Purpose |
 | --- | --- |
-| `delegate_task(from_agent_id, target_agent_id, task_description, context, reviewer_agent_id)` | Queue a job. Returns `job_id` and the chosen reviewer immediately. |
+| `delegate_task(from_agent_id, target_agent_id, task_description, context, reviewer_agent_id)` | Queue a job. Returns `job_id` and the chosen reviewer immediately, plus a `warning` when the assignee or reviewer is not running (see [Who is online](#who-is-online)). |
 | `check_task_status(job_id)` | Full job record: status, latest result and feedback, rejections, and `history`, every submit, fail, approve and reject note in order. |
 | `update_task(agent_id, job_id, action, note)` | Move a job through the lifecycle above. |
 | `send_message(from_agent_id, target_agent_id, message_type, content)` | `question`, `review_request`, `contradiction` or `info`. Wakes the recipient. |
-| `read_inbox(my_agent_id)` | Unread messages, your open work (to do, to review, delegated) and the team roster. |
+| `read_inbox(my_agent_id)` | Unread messages, your open work (to do, to review, delegated), the team roster and the agents online now. |
 | `wait_for_work(agent_id, timeout_seconds)` | Block until something needs you. Returns `events` or `idle`. Waiting costs no tokens. With `CONCLAVE_WAIT_TOOL=instant` it answers at once. |
 | `close_project(agent_id, summary)` | Only shown to the chief. Every agent gets a `closed` event with the summary and stops working. Listeners keep waiting until the idle timeout, so a new `delegate_task` reopens the project and wakes them. |
 | `write_shared_workspace(agent_id, file_name, content)` | Write your own `workspace_<name>.md`. |
@@ -250,7 +250,7 @@ You are <NAME>, the chief of a Conclave team. Call read_inbox(my_agent_id="<NAME
 Project: <PROJECT>
 
 1. Plan. Split the project into small tasks. Write the plan in workspace_<NAME>.md.
-2. Delegate. One delegate_task per task, with a self-contained description and acceptance criteria (including the test command). Prefer workers for routine tasks to save your own tokens.
+2. Delegate. One delegate_task per task, with a self-contained description and acceptance criteria (including the test command). Prefer workers for routine tasks to save your own tokens. Only delegate to agents listed as online by read_inbox. If delegate_task answers with a warning, tell the human which agent to start.
 3. End your turn after delegating. You will be woken up when a job is approved, escalated or failed, or when someone writes to you.
 4. Verify cheaply. When a job is approved, run its tests and read the result. Do not re-read the whole code. If tests fail, either fix it yourself when the fix is quick, or delegate a fix task with the failing output.
 5. Escalations: a task rejected max_rejections times comes back to you. Do it yourself, or hand it to a stronger model.
@@ -276,6 +276,14 @@ Whenever you have nothing (left) to do, call wait_for_work(agent_id="<NAME>") to
 ```
 
 With an adapter, the client puts the agent to sleep as soon as `wait_for_work` answers "idle". Without an adapter, `wait_for_work` blocks until there is work. When it answers "idle" after its timeout, the agent simply calls it again.
+
+## Who is online
+
+A job given to an agent whose session is closed waits forever, and nothing used to tell the chief. In a live test, an OpenCode chief picked a worker from the roster that was not running, and the project stalled.
+
+Conclave now records when it last saw each agent: on every tool call, and every 30 seconds while the agent's listener waits for it. An agent seen in the last 2 minutes is online, which means it will be woken up. `read_inbox` lists the agents online. `delegate_task` still queues the job when the assignee or reviewer is offline, because it may start later, but its answer then carries a `warning` saying when that agent was last seen.
+
+An agent busy on one long command makes no calls, so it can look offline for a while. A Claude Code chief only listens while it waits on someone, so it looks offline when it has nothing in flight.
 
 ## Small models and idle agents
 

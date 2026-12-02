@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -66,6 +67,8 @@ async def three_agent_flow(home: str) -> None:
         check("delegate returns at once, reviewer defaults to leadtech",
               ok and job["status"] == "pending" and job["reviewer"] == "leadtech", job)
         jid = job["job_id"]
+        check("delegating to agents that never connected warns the chief",
+              "dev has never connected" in job.get("warning", "") and "leadtech" in job["warning"], job)
 
         ok, w = await call(dev, "wait_for_work", agent_id="dev", timeout_seconds=5)
         check("dev is woken with the task", ok and w["status"] == "events" and types(w) == ["task"], w)
@@ -110,6 +113,9 @@ async def three_agent_flow(home: str) -> None:
 
         ok, job2 = await call(chief, "delegate_task", from_agent_id="architecte", target_agent_id="dev",
                               task_description="Hard task")
+        check("no warning once the assignee and reviewer are running", ok and "warning" not in job2, job2)
+        ok, inbox = await call(chief, "read_inbox", my_agent_id="architecte")
+        check("read_inbox lists who is online", ok and set(inbox["online"]) == {"architecte", "dev", "leadtech"}, inbox)
         j2 = job2["job_id"]
         for n in range(3):
             ok, r = await call(dev, "update_task", agent_id="dev", job_id=j2, action="submit", note=f"try {n}")
@@ -239,8 +245,16 @@ async def two_agent_flow(home: str) -> None:
         started = clock()
         ok, w = await call(boss, "wait_for_work", agent_id="boss", timeout_seconds=3)
         check("5th idle answer blocks twice as long (progressive brake)", ok and clock() - started >= 5.5, clock() - started)
+        ran = cli(home, "wait", "--agent", "coder", "--timeout", "1")
         ok, job = await call(boss, "delegate_task", from_agent_id="boss", target_agent_id="coder", task_description="t")
         check("two agents: custom names work, reviewer is the delegator", ok and job["reviewer"] == "boss", job)
+        check("an agent whose listener is waiting counts as online", ran.returncode == 3 and "warning" not in job, job)
+        db = sqlite3.connect(Path(home) / "conclave.db")
+        db.execute("UPDATE presence SET last_seen = '2000-01-01T00:00:00+00:00' WHERE agent = 'coder'")
+        db.commit()
+        db.close()
+        ok, job = await call(boss, "delegate_task", from_agent_id="boss", target_agent_id="coder", task_description="t")
+        check("an agent not seen for a while gets a warning", "coder was last seen" in job.get("warning", ""), job)
         started = clock()
         ok, w = await call(boss, "wait_for_work", agent_id="boss", timeout_seconds=3)
         check("real work resets the brake: the next idle answer is immediate", ok and clock() - started < 2, clock() - started)

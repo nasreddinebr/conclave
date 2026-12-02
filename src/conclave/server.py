@@ -129,6 +129,7 @@ CREATE TABLE IF NOT EXISTS notes (
     id INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL, author TEXT NOT NULL, action TEXT NOT NULL,
     note TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS presence (agent TEXT PRIMARY KEY, last_seen TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS notes_job ON notes (job_id, id);
 CREATE INDEX IF NOT EXISTS messages_inbox ON messages (recipient, read);
 CREATE INDEX IF NOT EXISTS jobs_assignee ON jobs (assignee, status);
@@ -218,6 +219,37 @@ mcp = FastMCP(
 
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+HEARTBEAT_SECONDS = 30
+PRESENCE_WINDOW_SECONDS = 120
+
+
+def _mark_seen(agent: str) -> None:
+    """Record that `agent` is running: it made a call, or its listener is waiting for it."""
+    with _db() as conn:
+        conn.execute(
+            "INSERT INTO presence VALUES (?, ?) ON CONFLICT(agent) DO UPDATE SET last_seen = excluded.last_seen",
+            (agent, _now()),
+        )
+
+
+def _last_seen(conn: sqlite3.Connection) -> dict[str, float]:
+    """Seconds since each agent was last seen. Agents never seen are missing."""
+    now = datetime.now(UTC)
+    return {
+        r["agent"]: (now - datetime.fromisoformat(r["last_seen"])).total_seconds()
+        for r in conn.execute("SELECT agent, last_seen FROM presence")
+    }
+
+
+def _absence(agent: str, seen: dict[str, float]) -> str | None:
+    """Why `agent` will probably not be woken up, or None when it is running."""
+    if agent not in seen:
+        return f"{agent} has never connected."
+    if seen[agent] > PRESENCE_WINDOW_SECONDS:
+        return f"{agent} was last seen {int(seen[agent] // 60)} min ago."
+    return None
 
 
 @contextmanager
@@ -339,6 +371,8 @@ def logged(fn: Callable[P, R]) -> Callable[P, R]:
     def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
         ctx = _ctx(fn.__name__, kwargs)
         try:
+            if BOUND_AGENT is not None:
+                _mark_seen(BOUND_AGENT)
             result = fn(*args, **kwargs)
         except Exception as exc:
             raise _fail(fn.__name__, ctx, exc) from exc
@@ -366,6 +400,7 @@ def delegate_task(
     """Queue a task for another agent and return its job_id immediately. The target is woken up.
 
     The reviewer defaults to the delegator in a two-agent team, otherwise to the team's reviewer.
+    A "warning" in the answer means the assignee or reviewer is not running, so nobody will pick the job up yet.
     """
     sender, target = _caller(from_agent_id), _member(target_agent_id)
     if sender == target:
@@ -391,7 +426,15 @@ def delegate_task(
             + (f"\n\nContext:\n{context}" if context else ""),
         )
         _render_board(conn)
-    return {"job_id": job_id, "status": "pending", "reviewer": reviewer}
+        seen = _last_seen(conn)
+    absent = [why for who in dict.fromkeys((target, reviewer)) if who != sender and (why := _absence(who, seen))]
+    result = {"job_id": job_id, "status": "pending", "reviewer": reviewer}
+    if absent:
+        result["warning"] = (
+            " ".join(absent) + " Its session is probably closed, so the job waits until it starts. "
+            "Ask the human to start it, or delegate to an agent listed as online by read_inbox."
+        )
+    return result
 
 
 @tool
@@ -556,10 +599,12 @@ def read_inbox(my_agent_id: AgentId) -> dict[str, Any]:
     with _db() as conn:
         messages = _take_unread(conn, me)
         work = _open_work(conn, me)
+        seen = _last_seen(conn)
     return {
         "agent_id": me,
         "role": team().agents[me].role,
         "team": {n: s.role for n, s in team().agents.items()},
+        "online": [n for n in team().agents if _absence(n, seen) is None],
         "messages": messages,
         **work,
     }
@@ -600,10 +645,14 @@ def _alive(pid: int) -> bool:
 async def _wait(me: str, timeout: float, parent: int | None = None) -> dict[str, Any]:
     """Poll until events or timeout. With `parent`, stop without consuming anything once that process is gone."""
     deadline = time.monotonic() + timeout
+    heartbeat = 0.0
     while True:
         if parent is not None and not _alive(parent):
             log.warning("parent process exited, listener stops", extra={"ctx": {"agent": me, "parent": parent}})
             return {"status": "idle", "events": []}
+        if time.monotonic() - heartbeat >= HEARTBEAT_SECONDS:
+            heartbeat = time.monotonic()
+            await asyncio.to_thread(_mark_seen, me)
         found = await asyncio.to_thread(_poll, me)
         if found is not None:
             return {"status": found[0], "events": found[1]}
