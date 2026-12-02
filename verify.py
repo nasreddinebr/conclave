@@ -241,6 +241,9 @@ async def two_agent_flow(home: str) -> None:
         check("5th idle answer blocks twice as long (progressive brake)", ok and clock() - started >= 5.5, clock() - started)
         ok, job = await call(boss, "delegate_task", from_agent_id="boss", target_agent_id="coder", task_description="t")
         check("two agents: custom names work, reviewer is the delegator", ok and job["reviewer"] == "boss", job)
+        started = clock()
+        ok, w = await call(boss, "wait_for_work", agent_id="boss", timeout_seconds=3)
+        check("real work resets the brake: the next idle answer is immediate", ok and clock() - started < 2, clock() - started)
 
 
 def bad_team(home: str) -> None:

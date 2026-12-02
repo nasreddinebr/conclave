@@ -343,6 +343,8 @@ def logged(fn: Callable[P, R]) -> Callable[P, R]:
         except Exception as exc:
             raise _fail(fn.__name__, ctx, exc) from exc
         log.info("ok", extra={"ctx": ctx})
+        if fn.__name__ in WORK_TOOLS:
+            _idle_streak.pop(BOUND_AGENT or "", None)
         return result
 
     return wrapper
@@ -611,6 +613,9 @@ async def _wait(me: str, timeout: float, parent: int | None = None) -> dict[str,
 
 
 _idle_streak: dict[str, int] = {}
+# Calls that change state end a "nothing to do" streak: after real work, the next idle answer is instant again.
+# Events usually reach an agent through its adapter, not through wait_for_work, so they cannot reset it.
+WORK_TOOLS = frozenset({"delegate_task", "update_task", "send_message", "write_shared_workspace", "close_project"})
 
 
 def _wait_seconds(streak: int, timeout_seconds: int) -> float:
