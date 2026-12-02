@@ -184,6 +184,18 @@ async def three_agent_flow(home: str) -> None:
               decision.get("decision") == "block" and "Done?" in decision.get("reason", "")
               and "end your turn" in decision["reason"] and "wait_for_work" not in decision["reason"], hook)
 
+        team_file = Path(home) / "team.json"
+        ok, err = await call(chief, "delegate_task", from_agent_id="architecte", target_agent_id="qa", task_description="t")
+        check("an agent missing from team.json is refused", not ok and "Unknown agent" in err, err)
+        team["agents"]["qa"] = {"role": "worker"}
+        team_file.write_text(json.dumps(team))
+        ok, job = await call(chief, "delegate_task", from_agent_id="architecte", target_agent_id="qa", task_description="t")
+        check("a running server sees an agent added to team.json, without restart", ok, job)
+        team_file.write_text("{broken")
+        ok, job = await call(chief, "delegate_task", from_agent_id="architecte", target_agent_id="qa", task_description="t")
+        check("a broken team.json edit keeps the last valid team running", ok, job)
+        team_file.write_text(json.dumps(team))
+
         dev_tools = {t.name for t in (await dev.list_tools()).tools}
         check("close_project is only shown to the chief", "close_project" not in dev_tools and "close_project" in tools, dev_tools)
         ok, r = await call(chief, "close_project", agent_id="architecte", summary="All approved.")

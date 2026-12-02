@@ -126,7 +126,7 @@ Edit it freely:
 - `max_rejections` is the number of rejections before a job is escalated to the chief.
 - `idle_timeout_minutes` is how long an agent keeps listening with nothing happening.
 
-Restart the agents after editing. An invalid file stops the server with a message that says what is wrong. Set `CONCLAVE_TEAM=/path/team.json` to keep the file somewhere else.
+Running servers pick up edits on their next call, so an agent added with `init --role` can get work without restarting the others. Two things are fixed when an agent's server starts: the team listed in its MCP instructions, and whether it sees `close_project`. Restart the agents after renaming agents or changing the chief. An invalid file stops a server at start with a message that says what is wrong. A running server keeps its last valid team and logs a warning. Set `CONCLAVE_TEAM=/path/team.json` to keep the file somewhere else.
 
 ### Environment variables
 

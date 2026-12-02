@@ -179,12 +179,30 @@ def _load_team() -> Team:
     return team
 
 
+_team_cache: tuple[int, Team] = (-1, DEFAULT_TEAM)
+
+
+def team() -> Team:
+    """The current team.json, re-read when it changes, so agents added by `init --role` work without restarts.
+
+    An edit that breaks the file keeps the last valid team running and logs why.
+    """
+    global _team_cache
+    try:
+        mtime = TEAM_PATH.stat().st_mtime_ns
+        if mtime != _team_cache[0]:
+            _team_cache = (mtime, Team.model_validate_json(TEAM_PATH.read_text(encoding="utf-8")))
+    except (OSError, ValidationError) as exc:
+        log.warning("team.json unreadable, keeping the last valid team", extra={"ctx": {"error": str(exc)}})
+    return _team_cache[1]
+
+
 log = _build_logger()
-TEAM = _load_team()
+_team_cache = (TEAM_PATH.stat().st_mtime_ns if TEAM_PATH.exists() else -1, _load_team())
 mcp = FastMCP(
     "conclave",
     instructions=(
-        f"Conclave team: {', '.join(f'{n} ({s.role})' for n, s in TEAM.agents.items())}. "
+        f"Conclave team: {', '.join(f'{n} ({s.role})' for n, s in team().agents.items())}. "
         + (
             f"You are {BOUND_AGENT}. "
             if BOUND_AGENT
@@ -236,8 +254,8 @@ def _caller(agent_id: str) -> str:
 
 
 def _member(agent_id: str) -> str:
-    if agent_id not in TEAM.agents:
-        raise ConclaveError(f"Unknown agent {agent_id!r}. Team is {list(TEAM.agents)}.")
+    if agent_id not in team().agents:
+        raise ConclaveError(f"Unknown agent {agent_id!r}. Team is {list(team().agents)}.")
     return agent_id
 
 
@@ -274,7 +292,7 @@ def _render_board(conn: sqlite3.Connection) -> None:
         "",
         "## Team",
         "",
-        *(f"- [[workspace_{n}]] `{n}` ({s.role}) {s.description}".rstrip() for n, s in TEAM.agents.items()),
+        *(f"- [[workspace_{n}]] `{n}` ({s.role}) {s.description}".rstrip() for n, s in team().agents.items()),
         "",
         "## Jobs",
         "",
@@ -350,7 +368,7 @@ def delegate_task(
     sender, target = _caller(from_agent_id), _member(target_agent_id)
     if sender == target:
         raise ConclaveError("An agent cannot delegate a task to itself.")
-    reviewer = _member(reviewer_agent_id) if reviewer_agent_id else TEAM.default_reviewer(sender, target)
+    reviewer = _member(reviewer_agent_id) if reviewer_agent_id else team().default_reviewer(sender, target)
     if reviewer == target:
         raise ConclaveError("The reviewer cannot be the agent doing the task.")
     if len(context) > MAX_TEXT:
@@ -415,7 +433,7 @@ def update_task(agent_id: AgentId, job_id: JobId, action: Action, note: str = ""
         status, rejections = rule.target, job["rejections"]
         if action == "reject":
             rejections += 1
-            if rejections >= TEAM.max_rejections:
+            if rejections >= team().max_rejections:
                 status = "escalated"
         fields = {"status": status, "rejections": rejections, "updated_at": _now()}
         if action in ("submit", "fail"):
@@ -454,7 +472,7 @@ def _notify(conn: sqlite3.Connection, me: str, job: dict[str, Any], action: str,
     elif action == "fail":
         _post(conn, me, delegator, "failed", f"Job {jid} failed: {note}")
     elif action == "approve":
-        for who in dict.fromkeys((assignee, delegator, TEAM.chief)):
+        for who in dict.fromkeys((assignee, delegator, team().chief)):
             if who != me:
                 _post(
                     conn,
@@ -465,16 +483,16 @@ def _notify(conn: sqlite3.Connection, me: str, job: dict[str, Any], action: str,
                     wakes=who != assignee,
                 )
     elif status == "escalated":
-        for who in dict.fromkeys((TEAM.chief, assignee, delegator)):
+        for who in dict.fromkeys((team().chief, assignee, delegator)):
             if who != me:
                 _post(
                     conn,
                     me,
                     who,
                     "escalation",
-                    f"Job {jid} was rejected {job['rejections'] + 1} times and is escalated to {TEAM.chief}. "
+                    f"Job {jid} was rejected {job['rejections'] + 1} times and is escalated to {team().chief}. "
                     f"Last feedback from {me}: {note}",
-                    wakes=who == TEAM.chief,
+                    wakes=who == team().chief,
                 )
     else:
         _post(
@@ -482,7 +500,7 @@ def _notify(conn: sqlite3.Connection, me: str, job: dict[str, Any], action: str,
             me,
             assignee,
             "review_result",
-            f"Job {jid} was rejected by {me} (rejection {job['rejections'] + 1}/{TEAM.max_rejections}). "
+            f"Job {jid} was rejected by {me} (rejection {job['rejections'] + 1}/{team().max_rejections}). "
             f"Fix this, then submit again:\n\n{note}",
         )
 
@@ -538,8 +556,8 @@ def read_inbox(my_agent_id: AgentId) -> dict[str, Any]:
         work = _open_work(conn, me)
     return {
         "agent_id": me,
-        "role": TEAM.agents[me].role,
-        "team": {n: s.role for n, s in TEAM.agents.items()},
+        "role": team().agents[me].role,
+        "team": {n: s.role for n, s in team().agents.items()},
         "messages": messages,
         **work,
     }
@@ -602,7 +620,7 @@ def _wait_seconds(streak: int, timeout_seconds: int) -> float:
     if streak < IDLE_ANSWERS_BEFORE_BLOCKING:
         return 0
     doubled: int = timeout_seconds * 2 ** (streak - IDLE_ANSWERS_BEFORE_BLOCKING)
-    return float(min(doubled, TEAM.idle_timeout_minutes * 60))
+    return float(min(doubled, team().idle_timeout_minutes * 60))
 
 
 async def wait_for_work(
@@ -637,21 +655,21 @@ mcp.tool()(wait_for_work)
 def close_project(agent_id: AgentId, summary: Text) -> dict[str, Any]:
     """Chief only. Close the project: every agent gets the summary and stops working. A new delegate_task reopens it."""
     me = _caller(agent_id)
-    if me != TEAM.chief:
-        raise ConclaveError(f"Only the chief ({TEAM.chief}) can close the project.")
+    if me != team().chief:
+        raise ConclaveError(f"Only the chief ({team().chief}) can close the project.")
     with _db() as conn:
         open_jobs = [
             r["id"] for r in conn.execute("SELECT id FROM jobs WHERE status IN ('pending', 'in_progress', 'in_review')")
         ]
         conn.execute("INSERT OR REPLACE INTO meta VALUES ('closed', ?)", (_now(),))
-        for other in TEAM.agents:
+        for other in team().agents:
             if other != me:
                 _post(conn, me, other, "closed", f"Project closed by {me}.\n\n{summary}\n\n{CLOSED_HINT}")
         _render_board(conn)
     return {"closed": True, "open_jobs_left": open_jobs}
 
 
-if BOUND_AGENT in (None, TEAM.chief):
+if BOUND_AGENT in (None, team().chief):
     mcp.tool()(close_project)
 
 
@@ -664,7 +682,7 @@ def write_shared_workspace(agent_id: AgentId, file_name: FileName, content: Text
     path = _workspace_path(file_name)
     verb = "updated" if path.exists() else "created"
     _atomic_write(path, content)
-    others = [a for a in TEAM.agents if a != me]
+    others = [a for a in team().agents if a != me]
     with _db() as conn:
         for other in others:
             _post(conn, me, other, "info", f"{me} {verb} {file_name}.", wakes=False)
@@ -727,7 +745,7 @@ def _cli_wait(args: argparse.Namespace) -> int:
     me = _member(args.agent)
     if args.only_if_busy and not _busy(me):
         return 0 if args.format == "claude-hook" else EXIT["idle"]
-    timeout = args.timeout if args.timeout is not None else TEAM.idle_timeout_minutes * 60
+    timeout = args.timeout if args.timeout is not None else team().idle_timeout_minutes * 60
     result = asyncio.run(_wait(me, timeout, parent=args.parent or os.getppid()))
     log.info("cli wait", extra={"ctx": {"agent": me, "status": result["status"], "events": len(result["events"])}})
     if args.format == "claude-hook":
@@ -820,7 +838,7 @@ def _install_claude_code(project: Path, agent: str, role: str) -> list[str]:
         f"CONCLAVE_HOME={shlex.quote(str(HOME))} {shlex.quote(sys.executable)} {shlex.quote(str(SERVER_PATH))} "
         f"wait --agent {agent}{busy} --format claude-hook"
     )
-    wait_limit = TEAM.idle_timeout_minutes * 60 + 60
+    wait_limit = team().idle_timeout_minutes * 60 + 60
     settings_path = project / ".claude" / "settings.local.json"
     settings = _read_json(settings_path)
     guard = (
