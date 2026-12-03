@@ -12,7 +12,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import AsyncExitStack
+from collections.abc import Iterator
+from contextlib import AsyncExitStack, contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -440,34 +441,80 @@ async def dispatch_flow(root: Path) -> None:
         for n, sig in enumerate((signal.SIGTERM, signal.SIGHUP), start=1):
             await call(boss, "send_message", from_agent_id="boss", target_agent_id="coder",
                        message_type="question", content=f"stopped by {sig.name}")
-            pids = root / f"pids-{sig.name}"
-            proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                    env={**env, "FAKE_HERMES_SLEEP": "300", "FAKE_HERMES_PIDS": str(pids)})
-            for _ in range(200):
-                if pids.exists() and len(pids.read_text().split()) == 2:
-                    break
-                time.sleep(0.1)
-            proc.send_signal(sig)
+            with slow_dispatch(args, env, root / f"pids-{sig.name}") as (proc, client, child):
+                proc.send_signal(sig)
+                code = proc.wait(timeout=30)
+                lost = (home / "conclave.log").read_text().count("coder: 1 event(s) lost, the run was interrupted")
+                check(f"{sig.name} stops dispatch, kills the client and its child, logs the lost events",
+                      code == 0 and gone(client) and gone(child) and lost == n, (code, gone(client), gone(child), lost))
+        await call(boss, "send_message", from_agent_id="boss", target_agent_id="coder",
+                   message_type="question", content="keep going after logout")
+        with slow_dispatch(args, env, root / "pids-nohup", prefix=["nohup"]) as (proc, client, child):
+            proc.send_signal(signal.SIGHUP)
+            time.sleep(2)
+            survived = proc.poll() is None and alive(client) and alive(child)
+            proc.send_signal(signal.SIGTERM)
             code = proc.wait(timeout=30)
-            client, child = map(int, pids.read_text().split())
-            lost = (home / "conclave.log").read_text().count("coder: 1 event(s) lost, the run was interrupted")
-            check(f"{sig.name} stops dispatch, kills the client and its child, logs the lost events",
-                  code == 0 and gone(client) and gone(child) and lost == n, (code, gone(client), gone(child), lost))
+            check("dispatch started with nohup keeps running on SIGHUP, then stops on SIGTERM",
+                  survived and code == 0 and gone(client) and gone(child), (survived, code))
+    probe = (
+        "import signal, server\n"
+        "try:\n    server._interrupt(signal.SIGTERM, None)\nexcept KeyboardInterrupt:\n    pass\n"
+        "print(all(signal.getsignal(s) == signal.SIG_IGN for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)))"
+    )
+    ran = subprocess.run([sys.executable, "-c", probe], cwd=SERVER.parent, env=env, capture_output=True, text=True)
+    check("once a stop signal is handled, further signals are ignored so cleanup and its log line finish",
+          ran.stdout.strip() == "True", (ran.stdout, ran.stderr[-500:]))
+
+
+@contextmanager
+def slow_dispatch(
+    args: list[str], env: dict[str, str], pids: Path, prefix: tuple[str, ...] | list[str] = ()
+) -> Iterator[tuple[subprocess.Popen[bytes], int, int]]:
+    """Run dispatch on a fake client that sleeps; yield it with the client's and its child's pids.
+
+    Whatever happens in the check, no fake process is left running afterwards.
+    """
+    proc = subprocess.Popen([*prefix, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            env={**env, "FAKE_HERMES_SLEEP": "300", "FAKE_HERMES_PIDS": str(pids)})
+    started: list[int] = []
+    try:
+        for _ in range(200):
+            if pids.exists() and len(pids.read_text().split()) == 2:
+                break
+            time.sleep(0.1)
+        started = [int(pid) for pid in pids.read_text().split()]
+        yield proc, started[0], started[1]
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        for pid in started:
+            with suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+
+
+def alive(pid: int) -> bool:
+    """True while `pid` runs (a zombie waiting to be reaped does not count)."""
+    try:
+        os.kill(pid, 0)
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except (ProcessLookupError, FileNotFoundError):
+        return False
 
 
 def gone(pid: int, wait: float = 5) -> bool:
-    """True once `pid` no longer runs (exited, or a zombie waiting for init to reap it)."""
+    """True once `pid` no longer runs, waiting up to `wait` seconds."""
     deadline = time.monotonic() + wait
-    while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-            state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-        except (ProcessLookupError, FileNotFoundError):
-            return True
-        if state == "Z":
-            return True
+    while alive(pid):
+        if time.monotonic() >= deadline:
+            return False
         time.sleep(0.05)
-    return False
+    return True
 
 
 async def main() -> None:
