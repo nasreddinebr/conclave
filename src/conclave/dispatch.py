@@ -6,10 +6,12 @@ run the client once on the agent's own session with the events as the prompt, th
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import re
+import signal
 import subprocess
 import tempfile
 import threading
@@ -21,9 +23,11 @@ from typing import Any, Protocol
 
 log = logging.getLogger("conclave.dispatch")
 
+EXIT_RUNNER_ERROR = 70
 EXIT_TIMEOUT = 124
 EXIT_NOT_RUNNABLE = 127
 SESSION_LINE = re.compile(r"^session_id:\s*(\S+)\s*$")
+SECRET = re.compile(r"sk-[A-Za-z0-9_-]{8,}|Bearer\s+\S+")
 ERROR_TAIL = 300
 
 Events = list[dict[str, Any]]
@@ -61,20 +65,43 @@ class HermesRunner:
         if self.hermes_home is not None:
             env["HERMES_HOME"] = str(self.hermes_home)
         try:
-            done = subprocess.run(
+            # Own process group, so a timeout can also stop the client's children (MCP servers, tool shells).
+            proc = subprocess.Popen(
                 self.argv(session_id),
-                input=prompt,
-                capture_output=True,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=self.timeout,
+                encoding="utf-8",
+                errors="replace",
                 env=env,
-                check=False,
+                start_new_session=True,
             )
-        except subprocess.TimeoutExpired as exc:
-            return RunResult(EXIT_TIMEOUT, session_id, str(exc))
         except OSError as exc:
             return RunResult(EXIT_NOT_RUNNABLE, session_id, str(exc))
-        return RunResult(done.returncode, _session_id(done.stderr) or session_id, done.stdout)
+        try:
+            stdout, stderr = proc.communicate(prompt, timeout=self.timeout)
+        except subprocess.TimeoutExpired as exc:
+            _kill_group(proc)
+            return RunResult(EXIT_TIMEOUT, session_id, str(exc))
+        except BaseException:
+            _kill_group(proc)  # Ctrl+C no longer reaches a client in its own session
+            raise
+        return RunResult(proc.returncode, _session_id(stderr) or session_id, stdout)
+
+
+def _kill_group(proc: subprocess.Popen[str]) -> None:
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            stream.close()
+    proc.wait()
+
+
+def redact(text: str) -> str:
+    """Hide API keys and bearer tokens a client may echo in an error, before it reaches the log."""
+    return SECRET.sub("[redacted]", text)
 
 
 def _session_id(stderr: str) -> str | None:
@@ -150,13 +177,18 @@ class Dispatcher:
         session_id = self.store.load(self.agent, self.client)
         rendered = self.render(events)
         prompt = rendered if session_id else f"{self.bootstrap}\n\n{rendered}"
-        for attempt in range(self.max_attempts):
-            if attempt:
-                self.sleep(self.delay(attempt - 1))
-            result = self._run(prompt, session_id, len(events), attempt + 1)
-            if result.exit_code == 0:
-                self._remember(result.session_id, resumed=session_id is not None)
-                return True
+        try:
+            result = self._attempts(prompt, session_id, len(events))
+        except BaseException:
+            # The events were taken from the inbox already: say so before Ctrl+C or a crash ends the process.
+            log.error(
+                f"{self.agent}: {len(events)} event(s) lost, the run was interrupted",
+                extra=_ctx(self.agent, events=len(events)),
+            )
+            raise
+        if result is not None:
+            self._remember(result.session_id, resumed=session_id is not None)
+            return True
         log.error(
             f"{self.agent}: {len(events)} event(s) lost after {self.max_attempts} failed attempts",
             extra=_ctx(self.agent, events=len(events), attempts=self.max_attempts),
@@ -169,6 +201,16 @@ class Dispatcher:
             )
         return True
 
+    def _attempts(self, prompt: str, session_id: str | None, events: int) -> RunResult | None:
+        """Run the same prompt until it succeeds, with backoff. None when every attempt failed."""
+        for attempt in range(self.max_attempts):
+            if attempt:
+                self.sleep(self.delay(attempt - 1))
+            result = self._run(prompt, session_id, events, attempt + 1)
+            if result.exit_code == 0:
+                return result
+        return None
+
     def delay(self, retry: int) -> float:
         return float(min(self.base_delay * 2**retry, self.max_delay))
 
@@ -179,7 +221,11 @@ class Dispatcher:
 
     def _run(self, prompt: str, session_id: str | None, events: int, attempt: int) -> RunResult:
         started = time.monotonic()
-        result = self.runner.run(prompt, session_id)
+        try:
+            result = self.runner.run(prompt, session_id)
+        except Exception as exc:
+            log.warning("client runner raised", exc_info=True, extra=_ctx(self.agent, attempt=attempt))
+            result = RunResult(EXIT_RUNNER_ERROR, session_id, f"{type(exc).__name__}: {exc}")
         ctx = _ctx(
             self.agent,
             client=self.client,
@@ -192,7 +238,7 @@ class Dispatcher:
         if result.exit_code == 0:
             log.info("client run ok", extra=ctx)
         else:
-            ctx["ctx"]["error"] = result.output[-ERROR_TAIL:]
+            ctx["ctx"]["error"] = redact(result.output)[-ERROR_TAIL:]
             log.warning("client run failed", extra=ctx)
         return result
 

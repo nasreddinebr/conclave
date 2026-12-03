@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import AsyncExitStack
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -373,7 +374,8 @@ def plugin_guard() -> None:
 
 
 FAKE_HERMES = """#!{python}
-import json, os, sys
+import json, os, sys, time
+time.sleep(float(os.environ.get("FAKE_HERMES_SLEEP", "0")))
 record = {{"argv": sys.argv[1:], "stdin": sys.stdin.read(), "home": os.environ.get("HERMES_HOME")}}
 with open({log!r}, "a") as f:
     f.write(json.dumps(record) + "\\n")
@@ -403,6 +405,8 @@ async def dispatch_flow(root: Path) -> None:
         check("dispatch --once runs the client once and exits 0", ran.returncode == 0, ran.stderr[-2000:])
         check("dispatch sends the events on stdin, with the bootstrap",
               "write the parser" in first["stdin"] and "You are coder" in first["stdin"], first)
+        check("dispatch prompt tells the model to end its turn",
+              "then end your turn until something new arrives." in first["stdin"], first["stdin"][-200:])
         check("dispatch starts a new Hermes session the first time",
               first["argv"][:6] == ["chat", "--oneshot", "-Q", "--query-file", "-", "--model"]
               and "--resume" not in first["argv"] and first["home"] == str(root / "hh"), first)
@@ -418,6 +422,15 @@ async def dispatch_flow(root: Path) -> None:
               ran.returncode == 0 and len(lines) == 2 and second["argv"][-2:] == ["--resume", "local-test"], lines)
         check("a resumed session gets the events without the bootstrap",
               "status of the parser?" in second["stdin"] and "You are coder" not in second["stdin"], second)
+        await call(boss, "send_message", from_agent_id="boss", target_agent_id="coder",
+                   message_type="question", content="still there?")
+        started = datetime.now(UTC)
+        ran = subprocess.run(args, capture_output=True, text=True, timeout=120, env={**env, "FAKE_HERMES_SLEEP": "34"})
+        db = sqlite3.connect(home / "conclave.db")
+        seen = datetime.fromisoformat(db.execute("SELECT last_seen FROM presence WHERE agent = 'coder'").fetchone()[0])
+        db.close()
+        check("the agent stays online during a client run longer than a heartbeat",
+              ran.returncode == 0 and (seen - started).total_seconds() >= 25, (started, seen, ran.stderr[-500:]))
 
 
 async def main() -> None:

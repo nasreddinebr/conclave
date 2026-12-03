@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import os
+import signal
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
+import time
 import unittest
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,27 +19,30 @@ from unittest import mock
 # Test this checkout's code, not the copy the venv has installed.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from conclave.dispatch import Dispatcher, HermesRunner, RunResult, SessionStore  # noqa: E402
+from conclave.dispatch import Dispatcher, HermesRunner, RunResult, SessionStore, redact  # noqa: E402
 
 EVENT = {"type": "task", "sender": "boss", "created_at": "now", "content": "do it"}
 
 
 @dataclass
 class FakeRunner:
-    results: list[RunResult]
+    results: list[RunResult | BaseException]
     calls: list[tuple[str, str | None]] = field(default_factory=list)
 
     def run(self, prompt: str, session_id: str | None) -> RunResult:
         self.calls.append((prompt, session_id))
-        return self.results.pop(0)
+        result = self.results.pop(0)
+        if isinstance(result, BaseException):
+            raise result
+        return result
 
 
 def ok(session_id: str = "s1") -> RunResult:
     return RunResult(exit_code=0, session_id=session_id, output="done")
 
 
-def failed(session_id: str | None = None) -> RunResult:
-    return RunResult(exit_code=1, session_id=session_id, output="provider error")
+def failed(session_id: str | None = None, output: str = "provider error") -> RunResult:
+    return RunResult(exit_code=1, session_id=session_id, output=output)
 
 
 class DispatcherTest(unittest.TestCase):
@@ -115,7 +122,36 @@ class DispatcherTest(unittest.TestCase):
         self.waits = [[EVENT]]
         with self.assertLogs("conclave.dispatch", "INFO") as logs:
             self.dispatcher(runner).step()
-        self.assertFalse(any("BOOT" in line or "EVENTS" in line for line in logs.output), logs.output)
+        fields = [str(vars(record)) for record in logs.records]
+        self.assertFalse(any("BOOT" in f or "EVENTS" in f for f in fields), fields)
+
+    def test_runner_exception_counts_as_a_failed_attempt(self) -> None:
+        runner = FakeRunner([UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad"), ok("s1")])
+        self.waits = [[EVENT]]
+        with self.assertLogs("conclave.dispatch", "WARNING"):
+            self.assertTrue(self.dispatcher(runner).step())
+        self.assertEqual(len(runner.calls), 2)
+        self.assertEqual(self.delays, [5])
+        self.assertEqual(self.store.load("dev", "hermes"), "s1")
+
+    def test_interrupted_run_logs_the_lost_events_and_reraises(self) -> None:
+        self.store.save("dev", "hermes", "s1")
+        runner = FakeRunner([KeyboardInterrupt()])
+        self.waits = [[EVENT, EVENT]]
+        with self.assertLogs("conclave.dispatch", "ERROR") as logs, self.assertRaises(KeyboardInterrupt):
+            self.dispatcher(runner).step()
+        self.assertTrue(any("dev" in line and "2 event(s) lost" in line for line in logs.output), logs.output)
+        self.assertEqual(self.store.load("dev", "hermes"), "s1")
+
+    def test_failure_log_redacts_secrets_in_the_output_tail(self) -> None:
+        runner = FakeRunner([failed(output="x" * 400 + " key sk-or-v1-abcdef123456 rejected"), ok()])
+        self.waits = [[EVENT]]
+        with self.assertLogs("conclave.dispatch", "WARNING") as logs:
+            self.dispatcher(runner).step()
+        fields = str([vars(record) for record in logs.records])
+        self.assertNotIn("abcdef123456", fields)
+        self.assertIn("[redacted] rejected", fields)
+        self.assertNotIn("x" * 301, fields)
 
     def test_run_forever_once_stops_after_handled_events(self) -> None:
         runner = FakeRunner([ok("s1")])
@@ -173,8 +209,19 @@ class SessionStoreTest(unittest.TestCase):
         self.assertIsNone(self.store.load("dev", "hermes"))
 
 
-def completed(stdout: str = "answer", stderr: str = "", code: int = 0) -> subprocess.CompletedProcess[str]:
-    return subprocess.CompletedProcess(args=[], returncode=code, stdout=stdout, stderr=stderr)
+class RedactTest(unittest.TestCase):
+    def test_redacts_api_keys_and_bearer_tokens(self) -> None:
+        text = "HTTP 401: key sk-or-v1-0123abcd_EF rejected; Authorization: Bearer abc.def-123 sent"
+        self.assertEqual(redact(text), "HTTP 401: key [redacted] rejected; Authorization: [redacted] sent")
+
+    def test_leaves_short_or_unrelated_text_alone(self) -> None:
+        self.assertEqual(redact("task-runner sk-abc risk-free"), "task-runner sk-abc risk-free")
+
+
+def fake_popen(stdout: str = "answer", stderr: str = "", code: int = 0) -> Any:
+    proc = mock.MagicMock(pid=4242, returncode=code)
+    proc.communicate.return_value = (stdout, stderr)
+    return mock.patch("subprocess.Popen", return_value=proc)
 
 
 class HermesRunnerTest(unittest.TestCase):
@@ -183,48 +230,110 @@ class HermesRunnerTest(unittest.TestCase):
 
     def test_new_session_argv_stdin_env_and_session_id(self) -> None:
         stderr = "warming up\nsession_id: local-1\nsession_id: local-2  \n"
-        with mock.patch("subprocess.run", return_value=completed(stderr=stderr)) as run:
+        with fake_popen(stderr=stderr) as popen:
             result = self.runner.run("hello $(rm -rf /)", None)
-        args, kwargs = run.call_args
+        args, kwargs = popen.call_args
         self.assertEqual(args[0], self.base)
-        self.assertEqual(kwargs["input"], "hello $(rm -rf /)")
-        self.assertEqual(kwargs["timeout"], 60)
-        self.assertTrue(kwargs["capture_output"] and kwargs["text"])
+        self.assertEqual(popen.return_value.communicate.call_args, mock.call("hello $(rm -rf /)", timeout=60))
+        self.assertTrue(kwargs["text"] and kwargs["start_new_session"])
+        self.assertEqual((kwargs["encoding"], kwargs["errors"]), ("utf-8", "replace"))
+        self.assertEqual([kwargs[k] for k in ("stdin", "stdout", "stderr")], [subprocess.PIPE] * 3)
         self.assertFalse(kwargs.get("shell", False))
         self.assertEqual(kwargs["env"]["HERMES_HOME"], "/tmp/hh")
         self.assertEqual(result, RunResult(0, "local-2", "answer"))
 
     def test_resume_adds_the_flag_and_keeps_the_id_when_none_printed(self) -> None:
-        with mock.patch("subprocess.run", return_value=completed(stderr="Resumed session\n")) as run:
+        with fake_popen(stderr="Resumed session\n") as popen:
             result = self.runner.run("p", "local-9")
-        self.assertEqual(run.call_args.args[0], [*self.base, "--resume", "local-9"])
+        self.assertEqual(popen.call_args.args[0], [*self.base, "--resume", "local-9"])
         self.assertEqual(result.session_id, "local-9")
 
     def test_no_hermes_home_leaves_the_env_alone(self) -> None:
         runner = HermesRunner(model="m", provider="p", hermes_home=None)
-        with (
-            mock.patch.dict("os.environ", {"HERMES_HOME": "/outer"}),
-            mock.patch("subprocess.run", return_value=completed()) as run,
-        ):
+        with mock.patch.dict("os.environ", {"HERMES_HOME": "/outer"}), fake_popen() as popen:
             runner.run("p", None)
-        self.assertEqual(run.call_args.kwargs["env"]["HERMES_HOME"], "/outer")
-        self.assertEqual(run.call_args.kwargs["timeout"], 600)
+        self.assertEqual(popen.call_args.kwargs["env"]["HERMES_HOME"], "/outer")
+        self.assertEqual(popen.return_value.communicate.call_args.kwargs["timeout"], 600)
 
     def test_failure_exit_code_is_passed_through(self) -> None:
-        with mock.patch("subprocess.run", return_value=completed("bad model", "session_id: local-3\n", 1)):
+        with fake_popen("bad model", "session_id: local-3\n", 1):
             self.assertEqual(self.runner.run("p", None), RunResult(1, "local-3", "bad model"))
 
-    def test_timeout_maps_to_124(self) -> None:
-        with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["hermes"], 60)):
-            result = self.runner.run("p", "local-1")
-        self.assertEqual((result.exit_code, result.session_id), (124, "local-1"))
-        self.assertIn("timed out", result.output)
-
     def test_missing_executable_maps_to_127(self) -> None:
-        with mock.patch("subprocess.run", side_effect=FileNotFoundError("no hermes")):
+        with mock.patch("subprocess.Popen", side_effect=FileNotFoundError("no hermes")):
             result = self.runner.run("p", None)
         self.assertEqual((result.exit_code, result.session_id), (127, None))
         self.assertIn("no hermes", result.output)
+
+    def test_interrupt_kills_the_process_group_and_reraises(self) -> None:
+        with fake_popen() as popen, mock.patch("os.killpg") as killpg:
+            popen.return_value.communicate.side_effect = KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt):
+                self.runner.run("p", None)
+        killpg.assert_called_once_with(4242, signal.SIGKILL)
+
+
+FAKE_CLIENT = """#!{python}
+import subprocess, sys, time
+{body}
+"""
+
+
+class HermesRunnerProcessTest(unittest.TestCase):
+    """Runs a real fake client: decoding and process cleanup cannot be checked with a mock."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def runner(self, body: str, timeout: float = 10) -> HermesRunner:
+        exe = self.dir / "hermes"
+        exe.write_text(FAKE_CLIENT.format(python=sys.executable, body=textwrap.dedent(body)))
+        exe.chmod(0o755)
+        return HermesRunner(model="m", provider="p", hermes_home=None, executable=str(exe), timeout=timeout)
+
+    def test_non_utf8_output_is_replaced_not_fatal(self) -> None:
+        runner = self.runner("""
+            sys.stdout.buffer.write(b"ok \\xff\\xfe done")
+            sys.stderr.write("session_id: local-5\\n")
+        """)
+        result = runner.run("Écris le parseur ✓", None)
+        self.assertEqual(result, RunResult(0, "local-5", "ok \ufffd\ufffd done"))
+
+    def test_timeout_maps_to_124_and_kills_the_children(self) -> None:
+        pid_file = self.dir / "child.pid"
+        runner = self.runner(
+            f"""
+            child = subprocess.Popen(["sleep", "60"])
+            open({str(pid_file)!r}, "w").write(str(child.pid))
+            time.sleep(60)
+            """,
+            timeout=1,
+        )
+        started = time.monotonic()
+        result = runner.run("p", "local-1")
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual((result.exit_code, result.session_id), (124, "local-1"))
+        self.assertIn("timed out", result.output)
+        self.assertTrue(gone(int(pid_file.read_text())), "the client's child survived the timeout")
+
+
+def gone(pid: int, wait: float = 3) -> bool:
+    """True once `pid` no longer runs (exited, or a zombie waiting for init to reap it)."""
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+            state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except (ProcessLookupError, FileNotFoundError):
+            return True
+        if state == "Z":
+            return True
+        time.sleep(0.05)
+    return False
 
 
 if __name__ == "__main__":

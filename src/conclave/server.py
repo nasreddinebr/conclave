@@ -12,6 +12,7 @@ import re
 import shlex
 import sqlite3
 import sys
+import threading
 import time
 import traceback
 import uuid
@@ -817,7 +818,7 @@ def _cli_wait(args: argparse.Namespace) -> int:
     return EXIT[result["status"]]
 
 
-DISPATCH_SLEEP = "end your turn: Conclave wakes you when new work arrives"
+DISPATCH_SLEEP = "end your turn"
 
 
 def _hermes_runner(args: argparse.Namespace) -> dispatch.ClientRunner:
@@ -834,6 +835,15 @@ def _bootstrap(me: str) -> str:
         f"You are {me}, the {team().agents[me].role} of a Conclave team. "
         f"Use the conclave tools with your agent id {me!r}. When you are done with the events below, end your turn."
     )
+
+
+def _heartbeat(me: str, stop: threading.Event) -> None:
+    """Keep a dispatched agent online: a client run can last longer than the presence window."""
+    while not stop.wait(HEARTBEAT_SECONDS):
+        try:
+            _mark_seen(me)
+        except sqlite3.Error as exc:
+            log.warning("heartbeat failed", extra={"ctx": {"agent": me, "error": str(exc)}})
 
 
 def _cli_dispatch(args: argparse.Namespace) -> int:
@@ -853,10 +863,14 @@ def _cli_dispatch(args: argparse.Namespace) -> int:
         bootstrap=_bootstrap(me),
     )
     log.info("dispatch started", extra={"ctx": {"agent": me, "client": args.client, "once": args.once}})
+    stop = threading.Event()
+    threading.Thread(target=_heartbeat, args=(me, stop), name="conclave-heartbeat", daemon=True).start()
     try:
         dispatcher.run_forever(once=args.once)
     except KeyboardInterrupt:
         log.info("dispatch stopped", extra={"ctx": {"agent": me}})
+    finally:
+        stop.set()
     return 0
 
 
