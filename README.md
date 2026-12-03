@@ -251,7 +251,7 @@ conclave dispatch --agent dev --client hermes --model nvidia/nemotron-3.5-super-
 - A failed run is retried with the same prompt, up to 5 attempts, waiting 5 s, 10 s, 20 s, 40 s in between. If every attempt fails, the error is logged with the number of events lost; if it was a resumed session, it is dropped and the next wake starts a new one. The log keeps the last 300 characters of the client's output, with API keys and bearer tokens replaced by `[redacted]`.
 - A retry replays the whole prompt. If the model had already made tool calls before the run failed (for example a timeout after `send_message`), it may make them again.
 - `--timeout` is the limit for one client run (default 600 s). On timeout the client and its child processes are killed. `--once` exits after the first wake that had events.
-- Ctrl+C stops the dispatcher. A run in progress is cut off, and its events are not delivered again: the log records how many were lost.
+- Ctrl+C, `kill` (SIGTERM) and closing the terminal (SIGHUP) stop the dispatcher and kill the client with its child processes. A run in progress is cut off, and its events are not delivered again: the log records how many were lost.
 - While the dispatcher runs, the agent counts as online (see [Who is online](#who-is-online)), even during a long client run.
 - No agent prompt is needed: the events carry the work.
 

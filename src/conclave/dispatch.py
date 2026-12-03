@@ -174,10 +174,10 @@ class Dispatcher:
         if not events:
             log.debug("idle", extra=_ctx(self.agent))
             return False
-        session_id = self.store.load(self.agent, self.client)
-        rendered = self.render(events)
-        prompt = rendered if session_id else f"{self.bootstrap}\n\n{rendered}"
         try:
+            session_id = self.store.load(self.agent, self.client)
+            rendered = self.render(events)
+            prompt = rendered if session_id else f"{self.bootstrap}\n\n{rendered}"
             result = self._attempts(prompt, session_id, len(events))
         except BaseException:
             # The events were taken from the inbox already: say so before Ctrl+C or a crash ends the process.
@@ -224,7 +224,8 @@ class Dispatcher:
         try:
             result = self.runner.run(prompt, session_id)
         except Exception as exc:
-            log.warning("client runner raised", exc_info=True, extra=_ctx(self.agent, attempt=attempt))
+            # No traceback: it is not redacted. The redacted message is logged as the failed run's error.
+            log.warning("client runner raised", extra=_ctx(self.agent, attempt=attempt, error_type=type(exc).__name__))
             result = RunResult(EXIT_RUNNER_ERROR, session_id, f"{type(exc).__name__}: {exc}")
         ctx = _ctx(
             self.agent,

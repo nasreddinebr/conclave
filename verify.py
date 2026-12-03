@@ -6,10 +6,12 @@ import asyncio
 import json
 import os
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from pathlib import Path
@@ -374,7 +376,11 @@ def plugin_guard() -> None:
 
 
 FAKE_HERMES = """#!{python}
-import json, os, sys, time
+import json, os, subprocess, sys, time
+if os.environ.get("FAKE_HERMES_PIDS"):
+    child = subprocess.Popen(["sleep", "300"])
+    with open(os.environ["FAKE_HERMES_PIDS"], "w") as f:
+        f.write(f"{{os.getpid()}} {{child.pid}}")
 time.sleep(float(os.environ.get("FAKE_HERMES_SLEEP", "0")))
 record = {{"argv": sys.argv[1:], "stdin": sys.stdin.read(), "home": os.environ.get("HERMES_HOME")}}
 with open({log!r}, "a") as f:
@@ -431,6 +437,37 @@ async def dispatch_flow(root: Path) -> None:
         db.close()
         check("the agent stays online during a client run longer than a heartbeat",
               ran.returncode == 0 and (seen - started).total_seconds() >= 25, (started, seen, ran.stderr[-500:]))
+        for n, sig in enumerate((signal.SIGTERM, signal.SIGHUP), start=1):
+            await call(boss, "send_message", from_agent_id="boss", target_agent_id="coder",
+                       message_type="question", content=f"stopped by {sig.name}")
+            pids = root / f"pids-{sig.name}"
+            proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    env={**env, "FAKE_HERMES_SLEEP": "300", "FAKE_HERMES_PIDS": str(pids)})
+            for _ in range(200):
+                if pids.exists() and len(pids.read_text().split()) == 2:
+                    break
+                time.sleep(0.1)
+            proc.send_signal(sig)
+            code = proc.wait(timeout=30)
+            client, child = map(int, pids.read_text().split())
+            lost = (home / "conclave.log").read_text().count("coder: 1 event(s) lost, the run was interrupted")
+            check(f"{sig.name} stops dispatch, kills the client and its child, logs the lost events",
+                  code == 0 and gone(client) and gone(child) and lost == n, (code, gone(client), gone(child), lost))
+
+
+def gone(pid: int, wait: float = 5) -> bool:
+    """True once `pid` no longer runs (exited, or a zombie waiting for init to reap it)."""
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+            state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except (ProcessLookupError, FileNotFoundError):
+            return True
+        if state == "Z":
+            return True
+        time.sleep(0.05)
+    return False
 
 
 async def main() -> None:

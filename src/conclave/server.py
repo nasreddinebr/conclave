@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import shlex
+import signal
 import sqlite3
 import sys
 import threading
@@ -846,6 +847,10 @@ def _heartbeat(me: str, stop: threading.Event) -> None:
             log.warning("heartbeat failed", extra={"ctx": {"agent": me, "error": str(exc)}})
 
 
+def _interrupt(signum: int, frame: object) -> None:
+    raise KeyboardInterrupt
+
+
 def _cli_dispatch(args: argparse.Namespace) -> int:
     me = _member(args.agent)
 
@@ -865,12 +870,17 @@ def _cli_dispatch(args: argparse.Namespace) -> int:
     log.info("dispatch started", extra={"ctx": {"agent": me, "client": args.client, "once": args.once}})
     stop = threading.Event()
     threading.Thread(target=_heartbeat, args=(me, stop), name="conclave-heartbeat", daemon=True).start()
+    # The client runs in its own process group, out of reach of a terminal's signals: route SIGTERM and SIGHUP
+    # through the Ctrl+C path, which kills the client's group and logs the lost events.
+    previous = {sig: signal.signal(sig, _interrupt) for sig in (signal.SIGTERM, signal.SIGHUP)}
     try:
         dispatcher.run_forever(once=args.once)
     except KeyboardInterrupt:
         log.info("dispatch stopped", extra={"ctx": {"agent": me}})
     finally:
         stop.set()
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
     return 0
 
 

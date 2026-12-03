@@ -143,6 +143,33 @@ class DispatcherTest(unittest.TestCase):
         self.assertTrue(any("dev" in line and "2 event(s) lost" in line for line in logs.output), logs.output)
         self.assertEqual(self.store.load("dev", "hermes"), "s1")
 
+    def test_interrupt_while_building_the_prompt_logs_the_lost_events(self) -> None:
+        dispatcher = self.dispatcher(FakeRunner([]))
+        dispatcher.render = mock.Mock(side_effect=KeyboardInterrupt)
+        self.waits = [[EVENT]]
+        with self.assertLogs("conclave.dispatch", "ERROR") as logs, self.assertRaises(KeyboardInterrupt):
+            dispatcher.step()
+        self.assertTrue(any("1 event(s) lost" in line for line in logs.output), logs.output)
+
+    def test_runner_exception_is_logged_without_an_unredacted_trace(self) -> None:
+        runner = FakeRunner([RuntimeError("auth failed for sk-or-v1-abcdef123456"), ok()])
+        self.waits = [[EVENT]]
+        with self.assertLogs("conclave.dispatch", "WARNING") as logs:
+            self.dispatcher(runner).step()
+        fields = str([vars(record) for record in logs.records])
+        self.assertNotIn("abcdef123456", fields)
+        self.assertIn("RuntimeError", fields)
+        self.assertTrue(all(record.exc_info is None for record in logs.records))
+
+    def test_secret_cut_by_the_tail_boundary_is_still_redacted(self) -> None:
+        runner = FakeRunner([failed(output="sk-" + "a" * 20 + " " + "b" * 289), ok()])
+        self.waits = [[EVENT]]
+        with self.assertLogs("conclave.dispatch", "WARNING") as logs:
+            self.dispatcher(runner).step()
+        fields = str([vars(record) for record in logs.records])
+        self.assertNotIn("aaaa", fields)
+        self.assertIn("[redacted] " + "b" * 289, fields)
+
     def test_failure_log_redacts_secrets_in_the_output_tail(self) -> None:
         runner = FakeRunner([failed(output="x" * 400 + " key sk-or-v1-abcdef123456 rejected"), ok()])
         self.waits = [[EVENT]]
