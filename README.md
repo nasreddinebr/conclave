@@ -238,6 +238,31 @@ plus the hooks from `src/conclave/adapters/claude-code/settings.json` in `.claud
 
 Use the same `command`, `args` and `env` as above in the client's MCP config, and use the "no adapter" prompt below.
 
+## Clients without a wake-up hook (Hermes)
+
+Hermes Agent has no end-of-turn hook that could keep an agent asleep. For such clients, `conclave dispatch` is the adapter: a small process that waits for the agent's events without running the model, then runs the client headless on the agent's own session with the events as the prompt, then waits again. No event, no model call, so an idle agent costs no tokens.
+
+```bash
+conclave dispatch --agent dev --client hermes --model nvidia/nemotron-3.5-super-vl:free \
+  [--provider openrouter] [--hermes-home DIR] [--timeout SECONDS] [--once]
+```
+
+- The first wake starts a new Hermes session (`hermes chat --oneshot -Q --query-file -`, prompt on stdin) and adds a short text telling the model who it is. Later wakes resume that session (`--resume <id>`). The id is kept in `$CONCLAVE_HOME/dispatch/<agent>.json`.
+- A failed run is retried with the same prompt, up to 5 attempts, waiting 5 s, 10 s, 20 s, 40 s in between. If every attempt fails, the error is logged with the number of events lost; if it was a resumed session, it is dropped and the next wake starts a new one.
+- `--timeout` is the limit for one client run (default 600 s). `--once` exits after the first wake that had events. Ctrl+C stops it.
+- No agent prompt is needed: the events carry the work.
+
+Use **one `HERMES_HOME` per agent** (`--hermes-home`). Hermes does not pass the shell environment to its MCP servers, so that home's `config.yaml` must define the `conclave` server with `CONCLAVE_HOME` and `CONCLAVE_AGENT_ID` in its `env`. The OpenRouter key goes in `<HERMES_HOME>/.env` as `OPENROUTER_API_KEY`.
+
+```yaml
+model: {provider: openrouter, default: nvidia/nemotron-3.5-super-vl:free}
+mcp_servers:
+  conclave:
+    command: /abs/path/to/python
+    args: ["/abs/path/to/site-packages/conclave/server.py"]
+    env: {CONCLAVE_HOME: /abs/path/conclave_data, CONCLAVE_AGENT_ID: dev, CONCLAVE_WAIT_TOOL: instant}
+```
+
 ## Agent prompts
 
 Send each agent its prompt once, at the start of its session. With an adapter, that's the only manual step. Replace `<NAME>`.

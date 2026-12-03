@@ -372,6 +372,54 @@ def plugin_guard() -> None:
         check(f"opencode guard on {tool} {next(iter(args.values()))[:40]!r}: {want}", want in got, got)
 
 
+FAKE_HERMES = """#!{python}
+import json, os, sys
+record = {{"argv": sys.argv[1:], "stdin": sys.stdin.read(), "home": os.environ.get("HERMES_HOME")}}
+with open({log!r}, "a") as f:
+    f.write(json.dumps(record) + "\\n")
+print("done")
+print("session_id: local-test", file=sys.stderr)
+"""
+
+
+async def dispatch_flow(root: Path) -> None:
+    home, bin_dir, calls = root / "data", root / "bin", root / "hermes-calls.jsonl"
+    home.mkdir()
+    bin_dir.mkdir()
+    (home / "team.json").write_text(json.dumps({"agents": {"boss": {"role": "chief"}, "coder": {"role": "worker"}}}))
+    fake = bin_dir / "hermes"
+    fake.write_text(FAKE_HERMES.format(python=sys.executable, log=str(calls)))
+    fake.chmod(0o755)
+    env = {**os.environ, "CONCLAVE_HOME": str(home), "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+    args = [sys.executable, str(SERVER), "dispatch", "--agent", "coder", "--client", "hermes", "--model", "m",
+            "--hermes-home", str(root / "hh"), "--once"]
+    async with AsyncExitStack() as stack:
+        boss = await connect(stack, str(home), "boss")
+        ok, job = await call(boss, "delegate_task", from_agent_id="boss", target_agent_id="coder",
+                             task_description="write the parser")
+        check("dispatch: job delegated to the worker", ok, job)
+        ran = subprocess.run(args, capture_output=True, text=True, timeout=60, env=env)
+        first = json.loads(calls.read_text().splitlines()[0])
+        check("dispatch --once runs the client once and exits 0", ran.returncode == 0, ran.stderr[-2000:])
+        check("dispatch sends the events on stdin, with the bootstrap",
+              "write the parser" in first["stdin"] and "You are coder" in first["stdin"], first)
+        check("dispatch starts a new Hermes session the first time",
+              first["argv"][:6] == ["chat", "--oneshot", "-Q", "--query-file", "-", "--model"]
+              and "--resume" not in first["argv"] and first["home"] == str(root / "hh"), first)
+        saved = json.loads((home / "dispatch" / "coder.json").read_text())
+        check("dispatch saves the session id", saved == {"client": "hermes", "session_id": "local-test"}, saved)
+        ok, sent = await call(boss, "send_message", from_agent_id="boss", target_agent_id="coder",
+                              message_type="question", content="status of the parser?")
+        check("dispatch: a question is sent to the worker", ok, sent)
+        ran = subprocess.run(args, capture_output=True, text=True, timeout=60, env=env)
+        lines = calls.read_text().splitlines()
+        second = json.loads(lines[-1])
+        check("dispatch resumes the saved session on the next wake",
+              ran.returncode == 0 and len(lines) == 2 and second["argv"][-2:] == ["--resume", "local-test"], lines)
+        check("a resumed session gets the events without the bootstrap",
+              "status of the parser?" in second["stdin"] and "You are coder" not in second["stdin"], second)
+
+
 async def main() -> None:
     root = Path(tempfile.mkdtemp(prefix="conclave-verify-"))
     homes = [str(root / n) for n in ("three", "two", "bad")]
@@ -383,6 +431,8 @@ async def main() -> None:
     await three_agent_flow(homes[0])
     await two_agent_flow(homes[1])
     bad_team(homes[2])
+    (root / "dispatch").mkdir()
+    await dispatch_flow(root / "dispatch")
     log = (Path(homes[0]) / "conclave.log").read_text().splitlines()
     check("structured JSON log written", len(log) > 40 and all(json.loads(line)["level"] for line in log), len(log))
     print(f"\nAll checks passed. Data folders in {root}")

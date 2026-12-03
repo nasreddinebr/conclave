@@ -26,6 +26,11 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
+if __package__:
+    from . import dispatch
+else:  # run as a file (python server.py): this folder is on sys.path, so load the sibling module
+    import dispatch  # type: ignore[import-not-found, no-redef]
+
 HOME = Path(os.environ.get("CONCLAVE_HOME", Path.cwd() / "conclave_data")).resolve()
 WORKSPACE = HOME / "workspace"
 DB_PATH = HOME / "conclave.db"
@@ -812,6 +817,49 @@ def _cli_wait(args: argparse.Namespace) -> int:
     return EXIT[result["status"]]
 
 
+DISPATCH_SLEEP = "end your turn: Conclave wakes you when new work arrives"
+
+
+def _hermes_runner(args: argparse.Namespace) -> dispatch.ClientRunner:
+    home = Path(args.hermes_home).resolve() if args.hermes_home else None
+    return dispatch.HermesRunner(model=args.model, provider=args.provider, hermes_home=home, timeout=args.timeout)
+
+
+RUNNERS: dict[str, Callable[[argparse.Namespace], dispatch.ClientRunner]] = {"hermes": _hermes_runner}
+
+
+def _bootstrap(me: str) -> str:
+    """First prompt of a new session: the client starts with no Conclave context of its own."""
+    return (
+        f"You are {me}, the {team().agents[me].role} of a Conclave team. "
+        f"Use the conclave tools with your agent id {me!r}. When you are done with the events below, end your turn."
+    )
+
+
+def _cli_dispatch(args: argparse.Namespace) -> int:
+    me = _member(args.agent)
+
+    def wait_events() -> list[dict[str, Any]] | None:
+        result = asyncio.run(_wait(me, team().idle_timeout_minutes * 60))
+        return result["events"] if result["status"] == "events" else None
+
+    dispatcher = dispatch.Dispatcher(
+        agent=me,
+        client=args.client,
+        runner=RUNNERS[args.client](args),
+        store=dispatch.SessionStore(HOME),
+        wait_events=wait_events,
+        render=lambda events: format_prompt(me, events, sleep=DISPATCH_SLEEP),
+        bootstrap=_bootstrap(me),
+    )
+    log.info("dispatch started", extra={"ctx": {"agent": me, "client": args.client, "once": args.once}})
+    try:
+        dispatcher.run_forever(once=args.once)
+    except KeyboardInterrupt:
+        log.info("dispatch stopped", extra={"ctx": {"agent": me}})
+    return 0
+
+
 SERVER_PATH = Path(__file__).resolve()
 ADAPTERS = SERVER_PATH.parent / "adapters"
 
@@ -966,6 +1014,16 @@ def main() -> None:
     wait.add_argument("--only-if-busy", action="store_true", help="Return at once unless the agent awaits something.")
     wait.add_argument("--parent", type=int, help="Stop without consuming events once this process is gone.")
     sub.add_parser("guard", help="Claude Code PreToolUse hook: block file-tool writes to Conclave files.")
+    disp = sub.add_parser(
+        "dispatch", help="Run a headless client for one agent each time it has events. The model never waits."
+    )
+    disp.add_argument("--agent", required=True)
+    disp.add_argument("--client", required=True, choices=sorted(RUNNERS))
+    disp.add_argument("--model", required=True, help="Model id passed to the client, e.g. a free OpenRouter model.")
+    disp.add_argument("--provider", default="openrouter")
+    disp.add_argument("--hermes-home", help="HERMES_HOME for this agent: its config.yaml, .env and sessions.")
+    disp.add_argument("--timeout", type=float, default=600, help="Seconds allowed for one client run.")
+    disp.add_argument("--once", action="store_true", help="Exit after the first wake-up that had events.")
     init = sub.add_parser(
         "init", help="Set up a client for one agent in a project. Uses CONCLAVE_HOME for shared data."
     )
@@ -975,7 +1033,7 @@ def main() -> None:
     init.add_argument("--project", default=".", help="Project folder to configure. Defaults to the current folder.")
     args = parser.parse_args()
     _init_storage()
-    commands = {"wait": _cli_wait, "init": _cli_init, "guard": _cli_guard}
+    commands = {"wait": _cli_wait, "init": _cli_init, "guard": _cli_guard, "dispatch": _cli_dispatch}
     if args.command in commands:
         try:
             raise SystemExit(commands[args.command](args))
