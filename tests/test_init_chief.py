@@ -81,6 +81,20 @@ class EnsureMemberTest(unittest.TestCase):
             conn.execute("INSERT INTO presence VALUES (?, ?)", ("architecte", server._now()))
         self.assert_refused_as_second_chief("architecte", "boss")
 
+    def test_a_default_chief_that_delegated_a_job_is_kept(self) -> None:
+        with server._db() as conn:
+            conn.execute(
+                "INSERT INTO jobs (id, delegator, assignee, reviewer, description, context, status, created_at, "
+                "updated_at) VALUES (?, 'architecte', 'dev', 'leadtech', 'd', 'c', 'pending', ?, ?)",
+                ("0" * 32, server._now(), server._now()),
+            )
+        self.assert_refused_as_second_chief("architecte", "boss")
+
+    def test_a_default_chief_that_sent_a_message_is_kept(self) -> None:
+        with server._db() as conn:
+            server._post(conn, "architecte", "dev", "question", "Ready?")
+        self.assert_refused_as_second_chief("architecte", "boss")
+
     def test_a_default_chief_with_an_edited_description_is_kept(self) -> None:
         data = json.loads(self.team_path.read_text(encoding="utf-8"))
         data["agents"]["architecte"]["description"] = "Our lead."

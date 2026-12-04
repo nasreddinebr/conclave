@@ -997,13 +997,22 @@ def _validate_team(data: dict[str, Any]) -> Team:
         raise ConclaveError(f"invalid team for {TEAM_PATH}: {exc.errors()[0]['msg']}") from exc
 
 
+def _was_used(conn: sqlite3.Connection, agent: str) -> bool:
+    """True when `agent` connected or appears in a job or message: an unbound process leaves no presence row."""
+    row = conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM presence WHERE agent = :a)"
+        " OR EXISTS (SELECT 1 FROM jobs WHERE :a IN (delegator, assignee, reviewer))"
+        " OR EXISTS (SELECT 1 FROM messages WHERE :a IN (sender, recipient))",
+        {"a": agent},
+    ).fetchone()
+    return bool(row[0])
+
+
 def _is_untouched_default_chief(team: Team, conn: sqlite3.Connection) -> bool:
-    """True when the chief is DEFAULT_TEAM's, unedited, and has never connected: nobody chose or used it."""
+    """True when the chief is DEFAULT_TEAM's, unedited, and never used: nobody chose or relied on it."""
     default = DEFAULT_TEAM.chief
     return (
-        team.chief == default
-        and team.agents[default] == DEFAULT_TEAM.agents[default]
-        and conn.execute("SELECT 1 FROM presence WHERE agent = ?", (default,)).fetchone() is None
+        team.chief == default and team.agents[default] == DEFAULT_TEAM.agents[default] and not _was_used(conn, default)
     )
 
 
