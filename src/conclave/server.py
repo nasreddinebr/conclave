@@ -989,18 +989,51 @@ def _write_json(path: Path, data: dict[str, Any]) -> None:
     _atomic_write(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
 
+def _validate_team(data: dict[str, Any]) -> Team:
+    """Build a Team, turning pydantic's rejection into a message for the user instead of a traceback."""
+    try:
+        return Team.model_validate(data)
+    except ValidationError as exc:
+        raise ConclaveError(f"invalid team for {TEAM_PATH}: {exc.errors()[0]['msg']}") from exc
+
+
+def _is_untouched_default_chief(team: Team, conn: sqlite3.Connection) -> bool:
+    """True when the chief is DEFAULT_TEAM's, unedited, and has never connected: nobody chose or used it."""
+    default = DEFAULT_TEAM.chief
+    return (
+        team.chief == default
+        and team.agents[default] == DEFAULT_TEAM.agents[default]
+        and conn.execute("SELECT 1 FROM presence WHERE agent = ?", (default,)).fetchone() is None
+    )
+
+
+def _replaceable_chief(team: Team) -> str:
+    """The chief a new chief may replace: only the untouched default one. Any real chief is refused."""
+    with _db() as conn:
+        if _is_untouched_default_chief(team, conn):
+            return team.chief
+    raise ConclaveError(
+        f"{team.chief!r} is already the chief in {TEAM_PATH}; a team has exactly one chief. "
+        f"Run init with --agent {team.chief}, or edit {TEAM_PATH}."
+    )
+
+
 def _ensure_member(agent: str, role: str | None) -> str:
     """Return the agent's role, adding the agent to team.json when --role is given and it is missing."""
-    team = Team.model_validate_json(TEAM_PATH.read_text(encoding="utf-8"))
+    team = _validate_team(_read_json(TEAM_PATH))
     if agent in team.agents:
         if role and team.agents[agent].role != role:
             raise ConclaveError(f"{agent!r} is already a {team.agents[agent].role} in {TEAM_PATH}. Edit it there.")
         return team.agents[agent].role
     if role is None:
         raise ConclaveError(f"{agent!r} is not in {TEAM_PATH} ({list(team.agents)}). Add it there or pass --role.")
-    team.agents[agent] = AgentSpec.model_validate({"role": role})
-    team = Team.model_validate(team.model_dump())
-    _atomic_write(TEAM_PATH, team.model_dump_json(indent=2) + "\n")
+    replaced = _replaceable_chief(team) if role == "chief" else None
+    agents = {name: spec.model_dump() for name, spec in team.agents.items() if name != replaced}
+    agents[agent] = {"role": role}
+    updated = _validate_team({**team.model_dump(), "agents": agents})
+    _atomic_write(TEAM_PATH, updated.model_dump_json(indent=2) + "\n")
+    if replaced:
+        print(f"Replaced the default chief {replaced!r} (never connected) with {agent!r} in {TEAM_PATH}.")
     return role
 
 

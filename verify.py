@@ -347,6 +347,17 @@ def init_flow(root: Path) -> None:
     r = init("--client", "opencode", "--agent", "dev", "--role", "chief")
     check("a conflicting --role is refused", r.returncode == 1 and "already a worker" in r.stderr, r.stderr)
 
+    home = root / "data-chief"  # init() reads home when called: the checks below run on a fresh home
+    r = init("--client", "claude-code", "--agent", "boss", "--role", "chief")
+    agents = json.loads((home / "team.json").read_text())["agents"] if r.returncode == 0 else {}
+    check("init --role chief on a fresh home replaces the untouched default chief",
+          r.returncode == 0 and "Replaced the default chief 'architecte'" in r.stdout
+          and {n: s["role"] for n, s in agents.items()} == {"dev": "worker", "leadtech": "reviewer", "boss": "chief"},
+          (r.stdout, r.stderr, agents))
+    r = init("--client", "claude-code", "--agent", "other", "--role", "chief")
+    check("a second chief is refused without a traceback",
+          r.returncode == 1 and "'boss' is already the chief" in r.stderr and "Traceback" not in r.stderr, r.stderr)
+
 
 PLUGIN_HARNESS = """
 const { Conclave } = await import(process.argv[1])

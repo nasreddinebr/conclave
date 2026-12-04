@@ -175,7 +175,7 @@ conclave init --client opencode --agent qa --role reviewer
 ```
 
 What it does:
-- **`team.json`.** It creates the default team if there is none. The agent must already be in it, unless `--role` is given, in which case it is added.
+- **`team.json`.** It creates the default team if there is none. The agent must already be in it, unless `--role` is given, in which case it is added. `--role chief` replaces the default chief `architecte` only while it is unedited and has never connected; otherwise a team keeps its one chief and `init` refuses a second.
 - **`--client opencode`.** It adds a `conclave` entry to `opencode.json` and links the plugin into `.opencode/plugin/conclave.ts`. One `opencode.json` serves every OpenCode agent of the project, because the agent's name comes from `CONCLAVE_AGENT_ID` at launch.
 - **OpenCode tool-call timeout.** OpenCode cuts an MCP tool call after 60 seconds by default, so `init` writes a `timeout` in the `conclave` entry that covers the longest possible wait: one hour plus a minute (`3660000` ms), or `idle_timeout_minutes` plus a minute when that is longer, and the server keeps a long `wait_for_work` alive with progress notifications every 20 seconds. If a call still times out, the plugin treats it like an idle answer and puts the agent to sleep. Run `init` again after raising `idle_timeout_minutes`.
 - **`--client claude-code`.** It adds a `conclave` entry to `.mcp.json`, bound to this agent, and two hooks to `.claude/settings.local.json`. The `Stop` hook wakes the agent: a chief's hook only waits while it has work in flight, and a worker's or reviewer's hook always waits for work. The `PreToolUse` hook runs `conclave guard` (see [Security](#security)).
