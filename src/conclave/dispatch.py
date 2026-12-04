@@ -1,6 +1,6 @@
 """Wake a headless client only when Conclave has events for its agent, so waiting costs no model tokens.
 
-For clients with no end-of-turn hook (Hermes Agent): wait for the agent's events without running the model,
+For clients with no end-of-turn hook (Hermes Agent, OpenClaw): wait for the agent's events without running the model,
 run the client once on the agent's own session with the events as the prompt, then wait again.
 """
 
@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -64,30 +65,102 @@ class HermesRunner:
         env = dict(os.environ)
         if self.hermes_home is not None:
             env["HERMES_HOME"] = str(self.hermes_home)
-        try:
-            # Own process group, so a timeout can also stop the client's children (MCP servers, tool shells).
-            proc = subprocess.Popen(
-                self.argv(session_id),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=env,
-                start_new_session=True,
-            )
-        except OSError as exc:
-            return RunResult(EXIT_NOT_RUNNABLE, session_id, str(exc))
-        try:
-            stdout, stderr = proc.communicate(prompt, timeout=self.timeout)
-        except subprocess.TimeoutExpired as exc:
-            _kill_group(proc)
-            return RunResult(EXIT_TIMEOUT, session_id, str(exc))
-        except BaseException:
-            _kill_group(proc)  # Ctrl+C no longer reaches a client in its own session
-            raise
-        return RunResult(proc.returncode, _session_id(stderr) or session_id, stdout)
+        code, stdout, stderr = _run_client(self.argv(session_id), env, prompt, self.timeout)
+        return RunResult(code, _session_id(stderr) or session_id, stdout)
+
+
+def _new_openclaw_session_id() -> str:
+    return f"conclave-{uuid.uuid4().hex}"
+
+
+@dataclass
+class OpenClawRunner:
+    model: str
+    openclaw_home: Path | None
+    executable: str = "openclaw"
+    timeout: float = 600
+    new_session_id: Callable[[], str] = _new_openclaw_session_id
+
+    def argv(self, session_id: str) -> list[str]:
+        # OpenClaw takes the session id we choose, for a new session as for a resumed one.
+        argv = [self.executable, "agent", "--local", "--session-id", session_id, "--message-file", "-", "--json"]
+        return [*argv, "--model", self.model, "--timeout", str(int(self.timeout))]
+
+    def env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        if self.openclaw_home is not None:
+            state = self.openclaw_home / "state"
+            env["OPENCLAW_HOME"] = str(self.openclaw_home)
+            env["OPENCLAW_STATE_DIR"] = str(state)
+            env["OPENCLAW_CONFIG_PATH"] = str(state / "openclaw.json")
+        return env
+
+    def run(self, prompt: str, session_id: str | None) -> RunResult:
+        sid = session_id or self.new_session_id()
+        # A margin over OpenClaw's own deadline, so it fires first and reports the failure as JSON.
+        code, stdout, _ = _run_client(self.argv(sid), self.env(), prompt, self.timeout + 30)
+        return _openclaw_result(code, stdout, sid)
+
+
+def _openclaw_result(code: int, stdout: str, sid: str) -> RunResult:
+    """Read OpenClaw's `--json` document; unparsable output is kept as is, with the exit code."""
+    try:
+        data = json.loads(stdout)
+    except ValueError:
+        return RunResult(code, sid, stdout)
+    if not isinstance(data, dict):
+        return RunResult(code, sid, stdout)
+    session_id = _get(data, "meta", "agentMeta", "sessionId")
+    sid = session_id if isinstance(session_id, str) and session_id else sid
+    if data.get("ok") is False:
+        message = _get(data, "error", "message")
+        return RunResult(code or 1, sid, message if isinstance(message, str) and message else stdout)
+    return RunResult(code, sid, "\n".join(_payload_texts(data.get("payloads"))))
+
+
+def _payload_texts(payloads: Any) -> list[str]:
+    if not isinstance(payloads, list):
+        return []
+    return [p["text"] for p in payloads if isinstance(p, dict) and isinstance(p.get("text"), str)]
+
+
+def _get(data: Any, *keys: str) -> Any:
+    for key in keys:
+        if not isinstance(data, dict):
+            return None
+        data = data.get(key)
+    return data
+
+
+def _run_client(argv: list[str], env: dict[str, str], prompt: str, timeout: float) -> tuple[int, str, str]:
+    """Run one client process with the prompt on stdin: (exit code, stdout, stderr).
+
+    A client that cannot start or times out gets EXIT_NOT_RUNNABLE or EXIT_TIMEOUT, with the reason as stdout.
+    """
+    try:
+        # Own process group, so a timeout can also stop the client's children (MCP servers, tool shells).
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return EXIT_NOT_RUNNABLE, str(exc), ""
+    try:
+        stdout, stderr = proc.communicate(prompt, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        _kill_group(proc)
+        return EXIT_TIMEOUT, str(exc), ""
+    except BaseException:
+        _kill_group(proc)  # Ctrl+C no longer reaches a client in its own session
+        raise
+    return proc.returncode, stdout, stderr
 
 
 def _kill_group(proc: subprocess.Popen[str]) -> None:

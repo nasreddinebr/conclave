@@ -822,12 +822,26 @@ def _cli_wait(args: argparse.Namespace) -> int:
 DISPATCH_SLEEP = "end your turn"
 
 
+def _client_home(args: argparse.Namespace) -> Path | None:
+    home = args.client_home or args.hermes_home
+    return Path(home).resolve() if home else None
+
+
 def _hermes_runner(args: argparse.Namespace) -> dispatch.ClientRunner:
-    home = Path(args.hermes_home).resolve() if args.hermes_home else None
+    home = _client_home(args)
     return dispatch.HermesRunner(model=args.model, provider=args.provider, hermes_home=home, timeout=args.timeout)
 
 
-RUNNERS: dict[str, Callable[[argparse.Namespace], dispatch.ClientRunner]] = {"hermes": _hermes_runner}
+def _openclaw_runner(args: argparse.Namespace) -> dispatch.ClientRunner:
+    if args.hermes_home:
+        raise ConclaveError("--hermes-home is for --client hermes only: use --client-home.")
+    return dispatch.OpenClawRunner(model=args.model, openclaw_home=_client_home(args), timeout=args.timeout)
+
+
+RUNNERS: dict[str, Callable[[argparse.Namespace], dispatch.ClientRunner]] = {
+    "hermes": _hermes_runner,
+    "openclaw": _openclaw_runner,
+}
 
 
 def _bootstrap(me: str) -> str:
@@ -1053,8 +1067,14 @@ def main() -> None:
     disp.add_argument("--agent", required=True)
     disp.add_argument("--client", required=True, choices=sorted(RUNNERS))
     disp.add_argument("--model", required=True, help="Model id passed to the client, e.g. a free OpenRouter model.")
-    disp.add_argument("--provider", default="openrouter")
-    disp.add_argument("--hermes-home", help="HERMES_HOME for this agent: its config.yaml, .env and sessions.")
+    disp.add_argument("--provider", default="openrouter", help="Hermes only (OpenClaw ignores it).")
+    home = disp.add_mutually_exclusive_group()
+    home.add_argument(
+        "--client-home",
+        metavar="DIR",
+        help="The client's own home for this agent: HERMES_HOME for Hermes, OPENCLAW_HOME for OpenClaw.",
+    )
+    home.add_argument("--hermes-home", metavar="DIR", help="Deprecated alias of --client-home, for Hermes only.")
     disp.add_argument("--timeout", type=float, default=600, help="Seconds allowed for one client run.")
     disp.add_argument("--once", action="store_true", help="Exit after the first wake-up that had events.")
     init = sub.add_parser(

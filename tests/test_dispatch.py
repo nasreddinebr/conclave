@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -19,7 +20,14 @@ from unittest import mock
 # Test this checkout's code, not the copy the venv has installed.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from conclave.dispatch import Dispatcher, HermesRunner, RunResult, SessionStore, redact  # noqa: E402
+from conclave.dispatch import (  # noqa: E402
+    Dispatcher,
+    HermesRunner,
+    OpenClawRunner,
+    RunResult,
+    SessionStore,
+    redact,
+)
 
 EVENT = {"type": "task", "sender": "boss", "created_at": "now", "content": "do it"}
 
@@ -291,6 +299,116 @@ class HermesRunnerTest(unittest.TestCase):
             result = self.runner.run("p", None)
         self.assertEqual((result.exit_code, result.session_id), (127, None))
         self.assertIn("no hermes", result.output)
+
+    def test_interrupt_kills_the_process_group_and_reraises(self) -> None:
+        with fake_popen() as popen, mock.patch("os.killpg") as killpg:
+            popen.return_value.communicate.side_effect = KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt):
+                self.runner.run("p", None)
+        killpg.assert_called_once_with(4242, signal.SIGKILL)
+
+
+def openclaw_json(text: str = "PONG", session_id: str | None = "conclave-abc") -> str:
+    meta = {"agentMeta": {"sessionId": session_id}} if session_id else {}
+    return json.dumps({"payloads": [{"text": text, "mediaUrl": None}], "meta": meta})
+
+
+class OpenClawRunnerTest(unittest.TestCase):
+    runner = OpenClawRunner(
+        model="openrouter/m:free", openclaw_home=Path("/tmp/oc"), timeout=60, new_session_id=lambda: "conclave-new"
+    )
+    base = ["openclaw", "agent", "--local", "--session-id"]
+    tail = ["--message-file", "-", "--json", "--model", "openrouter/m:free", "--timeout", "60"]
+
+    def test_new_session_argv_stdin_and_process_options(self) -> None:
+        with fake_popen(openclaw_json(session_id="conclave-new")) as popen:
+            result = self.runner.run("hello $(rm -rf /)", None)
+        args, kwargs = popen.call_args
+        self.assertEqual(args[0], [*self.base, "conclave-new", *self.tail])
+        self.assertEqual(popen.return_value.communicate.call_args, mock.call("hello $(rm -rf /)", timeout=90))
+        self.assertTrue(kwargs["text"] and kwargs["start_new_session"])
+        self.assertEqual((kwargs["encoding"], kwargs["errors"]), ("utf-8", "replace"))
+        self.assertEqual([kwargs[k] for k in ("stdin", "stdout", "stderr")], [subprocess.PIPE] * 3)
+        self.assertFalse(kwargs.get("shell", False))
+        self.assertEqual(result, RunResult(0, "conclave-new", "PONG"))
+
+    def test_resume_passes_the_given_session_id(self) -> None:
+        with fake_popen(openclaw_json(session_id="conclave-old")) as popen:
+            result = self.runner.run("p", "conclave-old")
+        self.assertEqual(popen.call_args.args[0], [*self.base, "conclave-old", *self.tail])
+        self.assertEqual(result.session_id, "conclave-old")
+
+    def test_default_session_id_is_fresh_and_prefixed(self) -> None:
+        runner = OpenClawRunner(model="m", openclaw_home=None)
+        ids = set()
+        for _ in range(2):
+            with fake_popen("not json") as popen:
+                runner.run("p", None)
+            ids.add(popen.call_args.args[0][4])
+        self.assertEqual(len(ids), 2)
+        self.assertTrue(all(sid.startswith("conclave-") for sid in ids), ids)
+
+    def test_home_sets_the_three_openclaw_variables(self) -> None:
+        with mock.patch.dict("os.environ", {"OPENROUTER_API_KEY": "k"}), fake_popen(openclaw_json()) as popen:
+            self.runner.run("p", None)
+        env = popen.call_args.kwargs["env"]
+        self.assertEqual(env["OPENCLAW_HOME"], "/tmp/oc")
+        self.assertEqual(env["OPENCLAW_STATE_DIR"], "/tmp/oc/state")
+        self.assertEqual(env["OPENCLAW_CONFIG_PATH"], "/tmp/oc/state/openclaw.json")
+        self.assertEqual(env["OPENROUTER_API_KEY"], "k")
+
+    def test_no_home_leaves_the_env_alone(self) -> None:
+        runner = OpenClawRunner(model="m", openclaw_home=None)
+        with mock.patch.dict("os.environ", {"OPENCLAW_HOME": "/outer"}), fake_popen(openclaw_json()) as popen:
+            runner.run("p", None)
+        env = popen.call_args.kwargs["env"]
+        self.assertEqual(env["OPENCLAW_HOME"], "/outer")
+        self.assertNotIn("OPENCLAW_STATE_DIR", env)
+        self.assertEqual(popen.call_args.args[0][-2:], ["--timeout", "600"])
+        self.assertEqual(popen.return_value.communicate.call_args.kwargs["timeout"], 630)
+
+    def test_payload_texts_are_joined(self) -> None:
+        stdout = json.dumps({"payloads": [{"text": "one"}, {"mediaUrl": "x"}, {"text": "two"}], "meta": {}})
+        with fake_popen(stdout):
+            self.assertEqual(self.runner.run("p", None).output, "one\ntwo")
+
+    def test_missing_agent_meta_keeps_the_session_id_we_chose(self) -> None:
+        with fake_popen(openclaw_json(session_id=None)):
+            self.assertEqual(self.runner.run("p", "conclave-old"), RunResult(0, "conclave-old", "PONG"))
+
+    def test_ok_false_is_a_failure_even_with_exit_0(self) -> None:
+        stdout = json.dumps({"ok": False, "error": {"type": "cli_error", "message": "Command reached its deadline"}})
+        with fake_popen(stdout, code=0):
+            self.assertEqual(self.runner.run("p", None), RunResult(1, "conclave-new", "Command reached its deadline"))
+
+    def test_ok_false_keeps_a_nonzero_exit_code(self) -> None:
+        stdout = json.dumps({"ok": False, "error": {"type": "cli_error", "message": "model not found"}})
+        with fake_popen(stdout, code=3):
+            self.assertEqual(self.runner.run("p", None).exit_code, 3)
+
+    def test_ok_false_without_a_message_returns_the_raw_output(self) -> None:
+        stdout = json.dumps({"ok": False, "error": {"type": "cli_error"}})
+        with fake_popen(stdout, code=1):
+            self.assertEqual(self.runner.run("p", None), RunResult(1, "conclave-new", stdout))
+
+    def test_unparsable_output_keeps_the_exit_code_and_raw_text(self) -> None:
+        for stdout, code in (("Gateway exploded", 1), ("plain answer", 0), ("[1, 2]", 0)):
+            with fake_popen(stdout, code=code):
+                self.assertEqual(self.runner.run("p", "conclave-old"), RunResult(code, "conclave-old", stdout))
+
+    def test_missing_executable_maps_to_127(self) -> None:
+        with mock.patch("subprocess.Popen", side_effect=FileNotFoundError("no openclaw")):
+            result = self.runner.run("p", None)
+        self.assertEqual((result.exit_code, result.session_id), (127, "conclave-new"))
+        self.assertIn("no openclaw", result.output)
+
+    def test_timeout_maps_to_124_and_kills_the_process_group(self) -> None:
+        with fake_popen() as popen, mock.patch("os.killpg") as killpg:
+            popen.return_value.communicate.side_effect = subprocess.TimeoutExpired("openclaw", 90)
+            result = self.runner.run("p", "conclave-old")
+        self.assertEqual((result.exit_code, result.session_id), (124, "conclave-old"))
+        self.assertIn("timed out", result.output)
+        killpg.assert_called_once_with(4242, signal.SIGKILL)
 
     def test_interrupt_kills_the_process_group_and_reraises(self) -> None:
         with fake_popen() as popen, mock.patch("os.killpg") as killpg:

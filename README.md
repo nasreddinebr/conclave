@@ -238,13 +238,13 @@ plus the hooks from `src/conclave/adapters/claude-code/settings.json` in `.claud
 
 Use the same `command`, `args` and `env` as above in the client's MCP config, and use the "no adapter" prompt below.
 
-## Clients without a wake-up hook (Hermes)
+## Clients without a wake-up hook (Hermes, OpenClaw)
 
-Hermes Agent has no end-of-turn hook that could keep an agent asleep. For such clients, `conclave dispatch` is the adapter: a small process that waits for the agent's events without running the model, then runs the client headless on the agent's own session with the events as the prompt, then waits again. No event, no model call, so an idle agent costs no tokens.
+Hermes Agent and OpenClaw have no end-of-turn hook that could keep an agent asleep. For such clients, `conclave dispatch` is the adapter: a small process that waits for the agent's events without running the model, then runs the client headless on the agent's own session with the events as the prompt, then waits again. No event, no model call, so an idle agent costs no tokens.
 
 ```bash
 conclave dispatch --agent dev --client hermes --model nvidia/nemotron-3.5-super-vl:free \
-  [--provider openrouter] [--hermes-home DIR] [--timeout SECONDS] [--once]
+  [--provider openrouter] [--client-home DIR] [--timeout SECONDS] [--once]
 ```
 
 - The first wake starts a new Hermes session (`hermes chat --oneshot -Q --query-file -`, prompt on stdin) and adds a short text telling the model who it is. Later wakes resume that session (`--resume <id>`). The id is kept in `$CONCLAVE_HOME/dispatch/<agent>.json`.
@@ -255,7 +255,7 @@ conclave dispatch --agent dev --client hermes --model nvidia/nemotron-3.5-super-
 - While the dispatcher runs, the agent counts as online (see [Who is online](#who-is-online)), even during a long client run.
 - No agent prompt is needed: the events carry the work.
 
-Use **one `HERMES_HOME` per agent** (`--hermes-home`). Hermes does not pass the shell environment to its MCP servers, so that home's `config.yaml` must define the `conclave` server with `CONCLAVE_HOME` and `CONCLAVE_AGENT_ID` in its `env`. The OpenRouter key goes in `<HERMES_HOME>/.env` as `OPENROUTER_API_KEY`.
+Use **one `HERMES_HOME` per agent** (`--client-home`; `--hermes-home` is a deprecated alias, refused together with `--client-home`). Hermes does not pass the shell environment to its MCP servers, so that home's `config.yaml` must define the `conclave` server with `CONCLAVE_HOME` and `CONCLAVE_AGENT_ID` in its `env`. The OpenRouter key goes in `<HERMES_HOME>/.env` as `OPENROUTER_API_KEY`.
 
 ```yaml
 model: {provider: openrouter, default: nvidia/nemotron-3.5-super-vl:free}
@@ -265,6 +265,34 @@ mcp_servers:
     args: ["/abs/path/to/site-packages/conclave/server.py"]
     env: {CONCLAVE_HOME: /abs/path/conclave_data, CONCLAVE_AGENT_ID: dev, CONCLAVE_WAIT_TOOL: instant}
 ```
+
+### OpenClaw
+
+```bash
+conclave dispatch --agent dev --client openclaw --model openrouter/<id>:free \
+  --client-home DIR [--timeout SECONDS] [--once]
+```
+
+- Every wake runs `openclaw agent --local --session-id <id> --message-file - --json --model <model> --timeout <seconds>`, prompt on stdin. No Gateway or daemon is needed. On the first wake Conclave picks the session id (`conclave-<random hex>`); later wakes pass the same id to resume the session.
+- The answer is read from the JSON document OpenClaw prints on stdout. A `{"ok": false, "error": {...}}` document is a failed run, even with exit code 0; its `error.message` is what the log keeps.
+- `--timeout` is passed to OpenClaw as its own deadline. The dispatcher kills the client only 30 s later, so OpenClaw reports the timeout itself.
+- `--provider` is ignored: `--model` takes `provider/model` or a model id.
+- The OpenRouter key goes in the dispatcher's environment as `OPENROUTER_API_KEY`; OpenClaw inherits it.
+
+Use **one home per agent** (`--client-home DIR`). Every run gets `OPENCLAW_HOME=DIR`, `OPENCLAW_STATE_DIR=DIR/state` and `OPENCLAW_CONFIG_PATH=DIR/state/openclaw.json`, so `~/.openclaw` stays untouched. Two runs on one state dir collide (the second fails on a lock), so never share a home between agents.
+
+Set up each agent's home once, with the same three variables:
+
+```bash
+export OPENCLAW_HOME=/abs/path/openclaw-dev OPENCLAW_STATE_DIR=/abs/path/openclaw-dev/state \
+  OPENCLAW_CONFIG_PATH=/abs/path/openclaw-dev/state/openclaw.json
+openclaw config set agents.defaults.model.primary openrouter/<id>:free
+openclaw mcp add conclave --command /abs/path/to/python --arg /abs/path/to/site-packages/conclave/server.py \
+  --env CONCLAVE_HOME=/abs/path/conclave_data --env CONCLAVE_AGENT_ID=dev --env CONCLAVE_WAIT_TOOL=instant \
+  --timeout 120
+```
+
+The first turn in a fresh home follows OpenClaw's own workspace bootstrap (`BOOTSTRAP.md`, `SOUL.md`...), so the model may greet the user before it handles the events (seen once, in a test run).
 
 ## Agent prompts
 

@@ -517,6 +517,63 @@ def gone(pid: int, wait: float = 5) -> bool:
     return True
 
 
+FAKE_OPENCLAW = """#!{python}
+import json, os, sys
+argv = sys.argv[1:]
+record = {{"argv": argv, "stdin": sys.stdin.read(), "home": os.environ.get("OPENCLAW_HOME"),
+          "state": os.environ.get("OPENCLAW_STATE_DIR"), "config": os.environ.get("OPENCLAW_CONFIG_PATH")}}
+with open({log!r}, "a") as f:
+    f.write(json.dumps(record) + "\\n")
+sid = argv[argv.index("--session-id") + 1]
+print(json.dumps({{"payloads": [{{"text": "done", "mediaUrl": None}}], "meta": {{"agentMeta": {{"sessionId": sid}}}}}}))
+"""
+
+
+async def openclaw_dispatch_flow(root: Path) -> None:
+    home, bin_dir, calls, oc_home = root / "data", root / "bin", root / "openclaw-calls.jsonl", root / "oc"
+    home.mkdir()
+    bin_dir.mkdir()
+    (home / "team.json").write_text(json.dumps({"agents": {"boss": {"role": "chief"}, "coder": {"role": "worker"}}}))
+    fake = bin_dir / "openclaw"
+    fake.write_text(FAKE_OPENCLAW.format(python=sys.executable, log=str(calls)))
+    fake.chmod(0o755)
+    env = {**os.environ, "CONCLAVE_HOME": str(home), "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+    base = [sys.executable, str(SERVER), "dispatch", "--agent", "coder", "--client", "openclaw",
+            "--model", "openrouter/m:free"]
+    args = [*base, "--client-home", str(oc_home), "--once"]
+    for extra, label, reason in (
+        (["--client-home", "a", "--hermes-home", "b"], "both homes", "not allowed with argument --client-home"),
+        (["--hermes-home", "b"], "--hermes-home with openclaw", "--hermes-home is for --client hermes only"),
+    ):
+        ran = subprocess.run([*base, *extra, "--once"], capture_output=True, text=True, timeout=20, env=env)
+        check(f"dispatch refuses {label}", ran.returncode != 0 and reason in ran.stderr, ran.stderr[-500:])
+    async with AsyncExitStack() as stack:
+        boss = await connect(stack, str(home), "boss")
+        ok, job = await call(boss, "delegate_task", from_agent_id="boss", target_agent_id="coder",
+                             task_description="write the parser")
+        check("openclaw dispatch: job delegated to the worker", ok, job)
+        ran = subprocess.run(args, capture_output=True, text=True, timeout=60, env=env)
+        check("openclaw dispatch --once runs the client once and exits 0", ran.returncode == 0, ran.stderr[-2000:])
+        first = json.loads(calls.read_text().splitlines()[0])
+        sid = first["argv"][first["argv"].index("--session-id") + 1]
+        check("openclaw dispatch starts a session with an id it chose, events and bootstrap on stdin",
+              first["argv"][:3] == ["agent", "--local", "--session-id"] and sid.startswith("conclave-")
+              and "write the parser" in first["stdin"] and "You are coder" in first["stdin"], first)
+        check("openclaw dispatch isolates the client in its home",
+              (first["home"], first["state"], first["config"])
+              == (str(oc_home), str(oc_home / "state"), str(oc_home / "state" / "openclaw.json")), first)
+        saved = json.loads((home / "dispatch" / "coder.json").read_text())
+        check("openclaw dispatch saves the session id", saved == {"client": "openclaw", "session_id": sid}, saved)
+        await call(boss, "send_message", from_agent_id="boss", target_agent_id="coder",
+                   message_type="question", content="status of the parser?")
+        ran = subprocess.run(args, capture_output=True, text=True, timeout=60, env=env)
+        lines = calls.read_text().splitlines()
+        second = json.loads(lines[-1])
+        check("openclaw dispatch resumes the saved session without the bootstrap",
+              ran.returncode == 0 and len(lines) == 2 and second["argv"][2:4] == ["--session-id", sid]
+              and "status of the parser?" in second["stdin"] and "You are coder" not in second["stdin"], lines)
+
+
 async def main() -> None:
     root = Path(tempfile.mkdtemp(prefix="conclave-verify-"))
     homes = [str(root / n) for n in ("three", "two", "bad")]
@@ -530,6 +587,8 @@ async def main() -> None:
     bad_team(homes[2])
     (root / "dispatch").mkdir()
     await dispatch_flow(root / "dispatch")
+    (root / "openclaw").mkdir()
+    await openclaw_dispatch_flow(root / "openclaw")
     log = (Path(homes[0]) / "conclave.log").read_text().splitlines()
     check("structured JSON log written", len(log) > 40 and all(json.loads(line)["level"] for line in log), len(log))
     print(f"\nAll checks passed. Data folders in {root}")
