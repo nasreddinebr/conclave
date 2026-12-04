@@ -88,12 +88,13 @@ export const Conclave: Plugin = async ({ client, directory }) => {
   }
 
   // OpenCode cuts an MCP call that runs too long and reports an error instead of the answer: treat it as idle.
-  // Each call is handled once, so a repeated update cannot abort a turn that started after the wake-up.
-  const timedOutCalls = new Set<string>()
+  // Each part is handled once, so a repeated update cannot abort a turn that started after the wake-up. The key is
+  // OpenCode's own part id: the call id comes from the model provider.
+  const timedOutParts = new Set<string>()
   const onPartUpdated = async (part: Part) => {
-    if (part.type !== "tool" || !part.tool.endsWith("wait_for_work") || timedOutCalls.has(part.callID)) return
+    if (part.type !== "tool" || !part.tool.endsWith("wait_for_work") || timedOutParts.has(part.id)) return
     if (part.state.status !== "error" || !/timed out/i.test(part.state.error)) return
-    timedOutCalls.add(part.callID)
+    timedOutParts.add(part.id)
     log("info", `${part.tool} timed out (${part.state.error}): treating it as idle`)
     await sleepThenListen(part.sessionID)
   }

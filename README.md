@@ -137,7 +137,7 @@ Running servers pick up edits on their next call, so an agent added with `init -
 | `CONCLAVE_TEAM` | `$CONCLAVE_HOME/team.json` | Team file location. |
 | `CONCLAVE_WAIT_TOOL` | `block` | Set to `instant` for clients that have an adapter. `wait_for_work` then answers at once, either with the pending events or with "nothing to do, end your turn", instead of blocking. See [Small models](#small-models-and-idle-agents). |
 | `CONCLAVE_LOG_LEVEL` | `INFO` | Log level. |
-| `CONCLAVE_PROGRESS_SECONDS` | `20` | While `wait_for_work` blocks, the server sends an MCP progress notification this often, so clients that reset their tool-call timeout on progress (OpenCode does) keep waiting. |
+| `CONCLAVE_PROGRESS_SECONDS` | `20` | While `wait_for_work` blocks, the server sends an MCP progress notification this often, so clients that reset their tool-call timeout on progress (OpenCode does) keep waiting. A number of seconds, at least 1. Any other value stops the server at start. |
 
 ## Autonomous mode: waking agents up
 
@@ -177,7 +177,7 @@ conclave init --client opencode --agent qa --role reviewer
 What it does:
 - **`team.json`.** It creates the default team if there is none. The agent must already be in it, unless `--role` is given, in which case it is added.
 - **`--client opencode`.** It adds a `conclave` entry to `opencode.json` and links the plugin into `.opencode/plugin/conclave.ts`. One `opencode.json` serves every OpenCode agent of the project, because the agent's name comes from `CONCLAVE_AGENT_ID` at launch.
-- **OpenCode tool-call timeout.** OpenCode cuts an MCP tool call after 60 seconds by default, so `init` writes `"timeout": 3660000` (one hour plus a minute, in ms) in the `conclave` entry, and the server keeps a long `wait_for_work` alive with progress notifications every 20 seconds. If a call still times out, the plugin treats it like an idle answer and puts the agent to sleep.
+- **OpenCode tool-call timeout.** OpenCode cuts an MCP tool call after 60 seconds by default, so `init` writes a `timeout` in the `conclave` entry that covers the longest possible wait: one hour plus a minute (`3660000` ms), or `idle_timeout_minutes` plus a minute when that is longer, and the server keeps a long `wait_for_work` alive with progress notifications every 20 seconds. If a call still times out, the plugin treats it like an idle answer and puts the agent to sleep. Run `init` again after raising `idle_timeout_minutes`.
 - **`--client claude-code`.** It adds a `conclave` entry to `.mcp.json`, bound to this agent, and two hooks to `.claude/settings.local.json`. The `Stop` hook wakes the agent: a chief's hook only waits while it has work in flight, and a worker's or reviewer's hook always waits for work. The `PreToolUse` hook runs `conclave guard` (see [Security](#security)).
 - **Your other settings are kept.** Other MCP servers, permissions and hooks stay as they were. Running `init` again converges to the same files. If a file is not valid JSON, `init` stops and says which one.
 - **It prints the command to start the agent.**

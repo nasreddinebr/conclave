@@ -295,6 +295,13 @@ def init_flow(root: Path) -> None:
     check("init opencode keeps the other MCP servers", "other" in oc["mcp"], oc)
     check("init opencode sets an MCP timeout longer than the longest wait_for_work",
           entry.get("timeout") == 3_660_000, entry)
+    team = json.loads((home / "team.json").read_text())
+    (home / "team.json").write_text(json.dumps({**team, "idle_timeout_minutes": 120}))
+    init("--client", "opencode", "--agent", "dev")
+    entry = json.loads((project / "opencode.json").read_text())["mcp"]["conclave"]
+    check("init opencode timeout covers a longer idle_timeout_minutes", entry.get("timeout") == 7_260_000, entry)
+    (home / "team.json").write_text(json.dumps(team))
+    init("--client", "opencode", "--agent", "dev")
     link = project / ".opencode" / "plugin" / "conclave.ts"
     plugin = SERVER.resolve().parent / "adapters" / "opencode" / "conclave.ts"
     check("init opencode links the plugin", link.is_symlink() and link.resolve() == plugin, link)
@@ -380,22 +387,33 @@ def plugin_guard() -> None:
 
 PLUGIN_TIMEOUT_HARNESS = """
 const { Conclave } = await import(process.argv[1])
-const calls = { abort: 0, listen: 0 }
-const never = () => new ReadableStream()
-const spawn = () => { calls.listen++; return { stdout: never(), stderr: never(), exited: new Promise(() => {}) } }
+const calls = { abort: 0, listen: 0, prompt: 0 }
+// Each listener wakes the agent at once, so a later sleep is not hidden by a listener still running.
+const body = (text) => new Response(text).body
+const spawn = () => {
+  calls.listen++
+  return { stdout: body("[Conclave] wake up"), stderr: body(""), exited: Promise.resolve(0) }
+}
 globalThis.Bun = { spawn }
 const noop = async () => ({})
-const session = { abort: async () => { calls.abort++; return {} } }
+const session = {
+  abort: async () => { calls.abort++; return {} },
+  promptAsync: async () => { calls.prompt++; return {} },
+}
 const plugin = () => Conclave({ client: { app: { log: noop }, tui: { showToast: noop }, session }, directory: "/p" })
+const settle = () => new Promise((done) => setTimeout(done, 50))
+const counts = () => [calls.abort, calls.listen, calls.prompt]
 const hooks = await plugin()
 const out = []
 for (const part of JSON.parse(process.argv[2])) {
   await hooks.event({ event: { type: "message.part.updated", properties: { part } } })
-  out.push([calls.abort, calls.listen])
+  await settle()
+  out.push(counts())
 }
 const idle = { content: [{ type: "text", text: '{"status": "idle"}' }], isError: false }
 await (await plugin())["tool.execute.after"]({ tool: "conclave_wait_for_work", sessionID: "s", callID: "c" }, idle)
-out.push([calls.abort, calls.listen])
+await settle()
+out.push(counts())
 console.log(JSON.stringify(out))
 """
 
@@ -406,22 +424,25 @@ def plugin_timeout() -> None:
         return
     timed_out = "MCP error -32001: Request timed out"
 
-    def part(tool: str, status: str, error: str = "", call_id: str = "c1") -> dict[str, Any]:
+    def part(tool: str, status: str, error: str = "", part_id: str = "p0") -> dict[str, Any]:
         state = {"status": status, "input": {}, **({"error": error} if error else {})}
-        return {"type": "tool", "tool": tool, "callID": call_id, "sessionID": "s", "state": state}
+        return {"id": part_id, "type": "tool", "tool": tool, "callID": "c9", "sessionID": "s", "state": state}
 
     cases = [
         ("a wait_for_work failing for another reason is ignored",
-         part("conclave_wait_for_work", "error", "bad args"), [0, 0]),
-        ("another tool timing out is ignored", part("conclave_read_inbox", "error", timed_out), [0, 0]),
-        ("a running wait_for_work is ignored", part("conclave_wait_for_work", "running"), [0, 0]),
-        ("a text part is ignored", {"type": "text", "text": "Request timed out", "sessionID": "s"}, [0, 0]),
-        ("a timed-out wait_for_work puts the agent to sleep and listens",
-         part("conclave_wait_for_work", "error", timed_out, "c9"), [1, 1]),
-        ("the same timed-out call seen again starts no second listener",
-         part("conclave_wait_for_work", "error", timed_out, "c9"), [1, 1]),
+         part("conclave_wait_for_work", "error", "bad args"), [0, 0, 0]),
+        ("another tool timing out is ignored", part("conclave_read_inbox", "error", timed_out), [0, 0, 0]),
+        ("a running wait_for_work is ignored", part("conclave_wait_for_work", "running"), [0, 0, 0]),
+        ("a text part is ignored",
+         {"id": "t", "type": "text", "text": "Request timed out", "sessionID": "s"}, [0, 0, 0]),
+        ("a timed-out wait_for_work puts the agent to sleep, listens, wakes it",
+         part("conclave_wait_for_work", "error", timed_out, "p1"), [1, 1, 1]),
+        ("the same timed-out part seen again after the wake-up is ignored",
+         part("conclave_wait_for_work", "error", timed_out, "p1"), [1, 1, 1]),
+        ("a later timed-out call (new part id, same call id) puts the agent to sleep again",
+         part("conclave_wait_for_work", "error", timed_out, "p2"), [2, 2, 2]),
     ]
-    idle_case = ("an idle answer still puts a new session to sleep and listens", None, [2, 2])
+    idle_case = ("an idle answer still puts a new session to sleep and listens", None, [3, 3, 3])
     env = {**os.environ, "CONCLAVE_AGENT_ID": "dev", "CONCLAVE_PYTHON": "x", "CONCLAVE_SERVER": "y",
            "CONCLAVE_HOME": "/p/data"}
     plugin = str(SERVER.parent / "adapters" / "opencode" / "conclave.ts")
@@ -430,7 +451,7 @@ def plugin_timeout() -> None:
     results = json.loads(ran.stdout) if ran.returncode == 0 else []
     check("plugin timeout harness runs under node", len(results) == len(cases) + 1, ran.stderr)
     for (label, _, want), got in zip([*cases, idle_case], results, strict=True):
-        check(f"opencode plugin: {label} (aborts, listeners)", got == want, got)
+        check(f"opencode plugin: {label} (aborts, listeners, wake-ups)", got == want, got)
 
 
 async def progress_flow(home: str) -> None:

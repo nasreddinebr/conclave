@@ -7,6 +7,7 @@ import asyncio
 import functools
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -41,9 +42,22 @@ BOUND_AGENT = os.environ.get("CONCLAVE_AGENT_ID") or None
 INSTANT_WAIT = os.environ.get("CONCLAVE_WAIT_TOOL", "block").lower() == "instant"
 IDLE_ANSWERS_BEFORE_BLOCKING = 3
 WAIT_TOOL_MAX_SECONDS = 3600
+
+
+def _progress_seconds(raw: str) -> float:
+    """Parse CONCLAVE_PROGRESS_SECONDS. nan or inf would silently turn the keepalive off, so they are refused."""
+    try:
+        seconds = float(raw)
+    except ValueError:
+        seconds = math.nan
+    if not math.isfinite(seconds) or seconds < 1:
+        raise SystemExit(f"CONCLAVE_PROGRESS_SECONDS must be a number of seconds, at least 1. Got {raw!r}.")
+    return seconds
+
+
 # A blocked wait_for_work sends an MCP progress notification this often, so a client's tool-call timeout
 # (60 s in OpenCode) restarts instead of cutting the call.
-PROGRESS_SECONDS = float(os.environ.get("CONCLAVE_PROGRESS_SECONDS", "20"))
+PROGRESS_SECONDS = _progress_seconds(os.environ.get("CONCLAVE_PROGRESS_SECONDS", "20"))
 CLOSED_HINT = "The project is closed. Call wait_for_work to go to sleep."
 MAX_TEXT = 200_000
 NAME_PATTERN = r"^[a-z][a-z0-9_-]{0,31}$"
@@ -722,7 +736,7 @@ async def wait_for_work(
     try:
         me = _caller(agent_id)
         streak = _idle_streak.get(me, 0)
-        result = await _wait(me, _wait_seconds(streak, timeout_seconds), on_tick=_keepalive(ctx))
+        result = await _wait(me, _wait_seconds(streak, timeout_seconds), on_tick=_keepalive(ctx, me))
         _idle_streak[me] = streak + 1 if result["status"] == "idle" else 0
         if result["status"] == "idle" and INSTANT_WAIT:
             result["hint"] = "Nothing to do. You are going to sleep and will be woken up when new work arrives."
@@ -734,11 +748,24 @@ async def wait_for_work(
     return result
 
 
-def _keepalive(ctx: Context[Any, Any, Any]) -> Tick:
-    """Progress notifications for a blocked call. Without a progress token from the client, the SDK sends nothing."""
+def _keepalive(ctx: Context[Any, Any, Any], agent: str) -> Tick:
+    """Progress notifications for a blocked call. Without a progress token from the client, the SDK sends nothing.
+
+    A failed send never fails the call: the wait goes on, and the failure is logged once per call.
+    """
+    warned = False
 
     async def tick(waited: float) -> None:
-        await ctx.report_progress(waited, message="Waiting for work")
+        nonlocal warned
+        try:
+            await ctx.report_progress(waited, message="Waiting for work")
+        except Exception as exc:
+            if not warned:
+                warned = True
+                log.warning(
+                    "progress notification failed, still waiting",
+                    extra={"ctx": {"agent": agent, "error": type(exc).__name__}},
+                )
 
     return tick
 
@@ -987,7 +1014,7 @@ def _install_opencode(project: Path, agent: str, role: str) -> list[str]:
         "type": "local",
         "command": [sys.executable, str(SERVER_PATH)],
         "enabled": True,
-        "timeout": (WAIT_TOOL_MAX_SECONDS + 60) * 1000,
+        "timeout": (max(WAIT_TOOL_MAX_SECONDS, team().idle_timeout_minutes * 60) + 60) * 1000,
         "environment": {
             "CONCLAVE_HOME": str(HOME),
             "CONCLAVE_AGENT_ID": "{env:CONCLAVE_AGENT_ID}",

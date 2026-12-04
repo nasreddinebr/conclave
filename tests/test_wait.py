@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -50,10 +51,27 @@ class FakeContext:
         self.reports.append(progress)
 
 
+class BrokenContext:
+    """A context whose progress sends fail, like a closed transport. Optionally posts a message on the first one."""
+
+    def __init__(self, message: str | None = None) -> None:
+        self.calls = 0
+        self.message = message
+
+    async def report_progress(self, progress: float, total: float | None = None, message: str | None = None) -> None:
+        self.calls += 1
+        if self.message is not None and self.calls == 1:
+            with server._db() as conn:
+                server._post(conn, "architecte", "dev", "question", self.message)
+        raise RuntimeError("write stream closed")
+
+
 class WaitTestCase(unittest.TestCase):
     def setUp(self) -> None:
         server._init_storage()
         server._idle_streak.clear()
+        with server._db() as conn:
+            conn.execute("DELETE FROM messages")
         self.clock = FakeClock()
         patcher = mock.patch.object(server, "CLOCK", server.WaitClock(now=self.clock.now, sleep=self.clock.sleep))
         patcher.start()
@@ -110,6 +128,47 @@ class WaitProgressTest(WaitTestCase):
         self.assertEqual(ctx.reports, [])
 
 
+class FailingProgressTest(WaitTestCase):
+    def test_a_failing_progress_send_does_not_fail_the_call(self) -> None:
+        ctx = BrokenContext()
+        with self.assertLogs(server.log, "WARNING") as logs:
+            result = asyncio.run(server.wait_for_work("dev", 50, ctx=ctx))  # type: ignore[arg-type]
+        self.assertEqual(result["status"], "idle")
+        self.assertEqual(ctx.calls, 2)
+        self.assertEqual(len(logs.records), 1, "one warning per call, not per tick")
+        self.assertEqual(logs.records[0].ctx["error"], "RuntimeError")  # type: ignore[attr-defined]
+
+    def test_a_message_posted_during_the_wait_is_still_returned(self) -> None:
+        ctx = BrokenContext(message="still there?")
+        with self.assertLogs(server.log, "WARNING"):
+            result = asyncio.run(server.wait_for_work("dev", 50, ctx=ctx))  # type: ignore[arg-type]
+        self.assertEqual(result["status"], "events")
+        self.assertEqual([e["content"] for e in result["events"]], ["still there?"])
+
+
+class ProgressSecondsTest(unittest.TestCase):
+    def test_valid_values(self) -> None:
+        self.assertEqual(server._progress_seconds("20"), 20.0)
+        self.assertEqual(server._progress_seconds("1"), 1.0)
+        self.assertEqual(server._progress_seconds("2.5"), 2.5)
+
+    def test_invalid_values_refuse_to_start_and_name_the_variable(self) -> None:
+        for raw in ("nan", "inf", "-inf", "0", "-1", "0.5", "abc", ""):
+            with self.subTest(raw=raw):
+                with self.assertRaises(SystemExit) as caught:
+                    server._progress_seconds(raw)
+                self.assertIn("CONCLAVE_PROGRESS_SECONDS", str(caught.exception.code))
+
+    def test_the_server_refuses_to_start(self) -> None:
+        env = {**os.environ, "CONCLAVE_HOME": _HOME.name, "CONCLAVE_PROGRESS_SECONDS": "abc"}
+        ran = subprocess.run(
+            [sys.executable, str(Path(server.__file__))], env=env, capture_output=True, text=True, timeout=30
+        )
+        self.assertEqual(ran.returncode, 1)
+        self.assertIn("CONCLAVE_PROGRESS_SECONDS", ran.stderr)
+        self.assertNotIn("Traceback", ran.stderr)
+
+
 class WaitSecondsTest(unittest.TestCase):
     def test_block_mode_waits_the_requested_time(self) -> None:
         with mock.patch.object(server, "INSTANT_WAIT", False):
@@ -151,6 +210,12 @@ class InstallOpenCodeTest(unittest.TestCase):
     def test_init_writes_an_mcp_timeout_longer_than_the_longest_wait(self) -> None:
         server._install_opencode(self.project, "dev", "worker")
         self.assertEqual(self.entry()["timeout"], (server.WAIT_TOOL_MAX_SECONDS + 60) * 1000)
+
+    def test_init_timeout_covers_a_longer_idle_timeout(self) -> None:
+        long_team = server.Team.model_validate({**server.DEFAULT_TEAM.model_dump(), "idle_timeout_minutes": 120})
+        with mock.patch.object(server, "team", return_value=long_team):
+            server._install_opencode(self.project, "dev", "worker")
+        self.assertEqual(self.entry()["timeout"], (120 * 60 + 60) * 1000)
 
     def test_init_again_updates_an_old_timeout(self) -> None:
         (self.project / "opencode.json").write_text(json.dumps({"mcp": {"conclave": {"timeout": 60000}}}))
