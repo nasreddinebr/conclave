@@ -17,14 +17,14 @@ import threading
 import time
 import traceback
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal, ParamSpec, TypeVar
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
@@ -40,6 +40,10 @@ TEAM_PATH = Path(os.environ.get("CONCLAVE_TEAM", HOME / "team.json")).resolve()
 BOUND_AGENT = os.environ.get("CONCLAVE_AGENT_ID") or None
 INSTANT_WAIT = os.environ.get("CONCLAVE_WAIT_TOOL", "block").lower() == "instant"
 IDLE_ANSWERS_BEFORE_BLOCKING = 3
+WAIT_TOOL_MAX_SECONDS = 3600
+# A blocked wait_for_work sends an MCP progress notification this often, so a client's tool-call timeout
+# (60 s in OpenCode) restarts instead of cutting the call.
+PROGRESS_SECONDS = float(os.environ.get("CONCLAVE_PROGRESS_SECONDS", "20"))
 CLOSED_HINT = "The project is closed. Call wait_for_work to go to sleep."
 MAX_TEXT = 200_000
 NAME_PATTERN = r"^[a-z][a-z0-9_-]{0,31}$"
@@ -649,23 +653,41 @@ def _alive(pid: int) -> bool:
     return True
 
 
-async def _wait(me: str, timeout: float, parent: int | None = None) -> dict[str, Any]:
-    """Poll until events or timeout. With `parent`, stop without consuming anything once that process is gone."""
-    deadline = time.monotonic() + timeout
-    heartbeat = 0.0
+@dataclass(frozen=True)
+class WaitClock:
+    """Time source of `_wait`, swapped for a fake one in tests."""
+
+    now: Callable[[], float] = time.monotonic
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+
+
+CLOCK = WaitClock()
+Tick = Callable[[float], Awaitable[None]]
+
+
+async def _wait(me: str, timeout: float, parent: int | None = None, on_tick: Tick | None = None) -> dict[str, Any]:
+    """Poll until events or timeout. With `parent`, stop without consuming anything once that process is gone.
+
+    `on_tick` gets the seconds waited so far, every PROGRESS_SECONDS while the wait goes on.
+    """
+    started = CLOCK.now()
+    deadline, heartbeat, ticked = started + timeout, 0.0, started
     while True:
         if parent is not None and not _alive(parent):
             log.warning("parent process exited, listener stops", extra={"ctx": {"agent": me, "parent": parent}})
             return {"status": "idle", "events": []}
-        if time.monotonic() - heartbeat >= HEARTBEAT_SECONDS:
-            heartbeat = time.monotonic()
+        if CLOCK.now() - heartbeat >= HEARTBEAT_SECONDS:
+            heartbeat = CLOCK.now()
             await asyncio.to_thread(_mark_seen, me)
         found = await asyncio.to_thread(_poll, me)
         if found is not None:
             return {"status": found[0], "events": found[1]}
-        if time.monotonic() >= deadline:
+        if CLOCK.now() >= deadline:
             return {"status": "idle", "events": []}
-        await asyncio.sleep(1)
+        if on_tick is not None and CLOCK.now() - ticked >= PROGRESS_SECONDS:
+            ticked = CLOCK.now()
+            await on_tick(ticked - started)
+        await CLOCK.sleep(1)
 
 
 _idle_streak: dict[str, int] = {}
@@ -685,7 +707,10 @@ def _wait_seconds(streak: int, timeout_seconds: int) -> float:
 
 
 async def wait_for_work(
-    agent_id: AgentId, timeout_seconds: Annotated[int, Field(ge=1, le=3600)] = 50
+    agent_id: AgentId,
+    timeout_seconds: Annotated[int, Field(ge=1, le=WAIT_TOOL_MAX_SECONDS)] = 50,
+    *,
+    ctx: Context[Any, Any, Any],
 ) -> dict[str, Any]:
     """Go to sleep: call this whenever you have nothing (left) to do. It returns the events that need you, if any.
 
@@ -693,20 +718,29 @@ async def wait_for_work(
     Status "idle": nothing to do. Your client puts you to sleep and wakes you up when new work arrives.
     Never invent work or job ids.
     """
-    ctx = _ctx("wait_for_work", {"agent_id": agent_id, "timeout_seconds": timeout_seconds})
+    log_ctx = _ctx("wait_for_work", {"agent_id": agent_id, "timeout_seconds": timeout_seconds})
     try:
         me = _caller(agent_id)
         streak = _idle_streak.get(me, 0)
-        result = await _wait(me, _wait_seconds(streak, timeout_seconds))
+        result = await _wait(me, _wait_seconds(streak, timeout_seconds), on_tick=_keepalive(ctx))
         _idle_streak[me] = streak + 1 if result["status"] == "idle" else 0
         if result["status"] == "idle" and INSTANT_WAIT:
             result["hint"] = "Nothing to do. You are going to sleep and will be woken up when new work arrives."
         if any(e["type"] == "closed" for e in result["events"]):
             result["hint"] = CLOSED_HINT
     except Exception as exc:
-        raise _fail("wait_for_work", ctx, exc) from exc
-    log.info("ok", extra={"ctx": {**ctx, "status": result["status"], "events": len(result["events"])}})
+        raise _fail("wait_for_work", log_ctx, exc) from exc
+    log.info("ok", extra={"ctx": {**log_ctx, "status": result["status"], "events": len(result["events"])}})
     return result
+
+
+def _keepalive(ctx: Context[Any, Any, Any]) -> Tick:
+    """Progress notifications for a blocked call. Without a progress token from the client, the SDK sends nothing."""
+
+    async def tick(waited: float) -> None:
+        await ctx.report_progress(waited, message="Waiting for work")
+
+    return tick
 
 
 mcp.tool()(wait_for_work)
@@ -953,6 +987,7 @@ def _install_opencode(project: Path, agent: str, role: str) -> list[str]:
         "type": "local",
         "command": [sys.executable, str(SERVER_PATH)],
         "enabled": True,
+        "timeout": (WAIT_TOOL_MAX_SECONDS + 60) * 1000,
         "environment": {
             "CONCLAVE_HOME": str(HOME),
             "CONCLAVE_AGENT_ID": "{env:CONCLAVE_AGENT_ID}",

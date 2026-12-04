@@ -293,6 +293,8 @@ def init_flow(root: Path) -> None:
           r.returncode == 0 and entry["command"] == [sys.executable, str(SERVER.resolve())]
           and entry["environment"]["CONCLAVE_HOME"] == str(home), (r.stderr, entry))
     check("init opencode keeps the other MCP servers", "other" in oc["mcp"], oc)
+    check("init opencode sets an MCP timeout longer than the longest wait_for_work",
+          entry.get("timeout") == 3_660_000, entry)
     link = project / ".opencode" / "plugin" / "conclave.ts"
     plugin = SERVER.resolve().parent / "adapters" / "opencode" / "conclave.ts"
     check("init opencode links the plugin", link.is_symlink() and link.resolve() == plugin, link)
@@ -374,6 +376,79 @@ def plugin_guard() -> None:
     check("plugin harness runs under node", len(results) == len(cases), ran.stderr)
     for (tool, args, want), got in zip(cases, results, strict=True):
         check(f"opencode guard on {tool} {next(iter(args.values()))[:40]!r}: {want}", want in got, got)
+
+
+PLUGIN_TIMEOUT_HARNESS = """
+const { Conclave } = await import(process.argv[1])
+const calls = { abort: 0, listen: 0 }
+const never = () => new ReadableStream()
+const spawn = () => { calls.listen++; return { stdout: never(), stderr: never(), exited: new Promise(() => {}) } }
+globalThis.Bun = { spawn }
+const noop = async () => ({})
+const session = { abort: async () => { calls.abort++; return {} } }
+const plugin = () => Conclave({ client: { app: { log: noop }, tui: { showToast: noop }, session }, directory: "/p" })
+const hooks = await plugin()
+const out = []
+for (const part of JSON.parse(process.argv[2])) {
+  await hooks.event({ event: { type: "message.part.updated", properties: { part } } })
+  out.push([calls.abort, calls.listen])
+}
+const idle = { content: [{ type: "text", text: '{"status": "idle"}' }], isError: false }
+await (await plugin())["tool.execute.after"]({ tool: "conclave_wait_for_work", sessionID: "s", callID: "c" }, idle)
+out.push([calls.abort, calls.listen])
+console.log(JSON.stringify(out))
+"""
+
+
+def plugin_timeout() -> None:
+    if shutil.which("node") is None:
+        print("SKIP  OpenCode plugin timeout: node is not installed")
+        return
+    timed_out = "MCP error -32001: Request timed out"
+
+    def part(tool: str, status: str, error: str = "", call_id: str = "c1") -> dict[str, Any]:
+        state = {"status": status, "input": {}, **({"error": error} if error else {})}
+        return {"type": "tool", "tool": tool, "callID": call_id, "sessionID": "s", "state": state}
+
+    cases = [
+        ("a wait_for_work failing for another reason is ignored",
+         part("conclave_wait_for_work", "error", "bad args"), [0, 0]),
+        ("another tool timing out is ignored", part("conclave_read_inbox", "error", timed_out), [0, 0]),
+        ("a running wait_for_work is ignored", part("conclave_wait_for_work", "running"), [0, 0]),
+        ("a text part is ignored", {"type": "text", "text": "Request timed out", "sessionID": "s"}, [0, 0]),
+        ("a timed-out wait_for_work puts the agent to sleep and listens",
+         part("conclave_wait_for_work", "error", timed_out, "c9"), [1, 1]),
+        ("the same timed-out call seen again starts no second listener",
+         part("conclave_wait_for_work", "error", timed_out, "c9"), [1, 1]),
+    ]
+    idle_case = ("an idle answer still puts a new session to sleep and listens", None, [2, 2])
+    env = {**os.environ, "CONCLAVE_AGENT_ID": "dev", "CONCLAVE_PYTHON": "x", "CONCLAVE_SERVER": "y",
+           "CONCLAVE_HOME": "/p/data"}
+    plugin = str(SERVER.parent / "adapters" / "opencode" / "conclave.ts")
+    ran = subprocess.run(["node", "--input-type=module", "-e", PLUGIN_TIMEOUT_HARNESS, plugin,
+                          json.dumps([p for _, p, _ in cases])], capture_output=True, text=True, timeout=20, env=env)
+    results = json.loads(ran.stdout) if ran.returncode == 0 else []
+    check("plugin timeout harness runs under node", len(results) == len(cases) + 1, ran.stderr)
+    for (label, _, want), got in zip([*cases, idle_case], results, strict=True):
+        check(f"opencode plugin: {label} (aborts, listeners)", got == want, got)
+
+
+async def progress_flow(home: str) -> None:
+    async with AsyncExitStack() as stack:
+        dev = await connect(stack, home, "dev", CONCLAVE_PROGRESS_SECONDS="1")
+        seen: list[float] = []
+
+        async def on_progress(progress: float, total: float | None, message: str | None) -> None:
+            seen.append(progress)
+
+        res = await dev.call_tool("wait_for_work", {"agent_id": "dev", "timeout_seconds": 4},
+                                  progress_callback=on_progress)
+        answer = json.loads(res.content[0].text) if res.content else {}
+        check("a blocked wait_for_work keeps the call alive with progress notifications",
+              not res.isError and answer.get("status") == "idle" and len(seen) >= 2 and seen == sorted(seen),
+              (seen, answer))
+        ok, w = await call(dev, "wait_for_work", agent_id="dev", timeout_seconds=2)
+        check("a blocked wait_for_work without a progress token still answers", ok and w["status"] == "idle", w)
 
 
 FAKE_HERMES = """#!{python}
@@ -580,8 +655,11 @@ async def main() -> None:
     (root / "init").mkdir()
     init_flow(root / "init")
     plugin_guard()
+    plugin_timeout()
     for h in homes:
         Path(h).mkdir()
+    (root / "progress").mkdir()
+    await progress_flow(str(root / "progress"))
     await three_agent_flow(homes[0])
     await two_agent_flow(homes[1])
     bad_team(homes[2])

@@ -137,6 +137,7 @@ Running servers pick up edits on their next call, so an agent added with `init -
 | `CONCLAVE_TEAM` | `$CONCLAVE_HOME/team.json` | Team file location. |
 | `CONCLAVE_WAIT_TOOL` | `block` | Set to `instant` for clients that have an adapter. `wait_for_work` then answers at once, either with the pending events or with "nothing to do, end your turn", instead of blocking. See [Small models](#small-models-and-idle-agents). |
 | `CONCLAVE_LOG_LEVEL` | `INFO` | Log level. |
+| `CONCLAVE_PROGRESS_SECONDS` | `20` | While `wait_for_work` blocks, the server sends an MCP progress notification this often, so clients that reset their tool-call timeout on progress (OpenCode does) keep waiting. |
 
 ## Autonomous mode: waking agents up
 
@@ -176,6 +177,7 @@ conclave init --client opencode --agent qa --role reviewer
 What it does:
 - **`team.json`.** It creates the default team if there is none. The agent must already be in it, unless `--role` is given, in which case it is added.
 - **`--client opencode`.** It adds a `conclave` entry to `opencode.json` and links the plugin into `.opencode/plugin/conclave.ts`. One `opencode.json` serves every OpenCode agent of the project, because the agent's name comes from `CONCLAVE_AGENT_ID` at launch.
+- **OpenCode tool-call timeout.** OpenCode cuts an MCP tool call after 60 seconds by default, so `init` writes `"timeout": 3660000` (one hour plus a minute, in ms) in the `conclave` entry, and the server keeps a long `wait_for_work` alive with progress notifications every 20 seconds. If a call still times out, the plugin treats it like an idle answer and puts the agent to sleep.
 - **`--client claude-code`.** It adds a `conclave` entry to `.mcp.json`, bound to this agent, and two hooks to `.claude/settings.local.json`. The `Stop` hook wakes the agent: a chief's hook only waits while it has work in flight, and a worker's or reviewer's hook always waits for work. The `PreToolUse` hook runs `conclave guard` (see [Security](#security)).
 - **Your other settings are kept.** Other MCP servers, permissions and hooks stay as they were. Running `init` again converges to the same files. If a file is not valid JSON, `init` stops and says which one.
 - **It prints the command to start the agent.**
@@ -206,6 +208,7 @@ With Claude Code, the session looks busy while the hook waits. Press Esc to take
       "type": "local",
       "command": ["/abs/path/to/python", "/abs/path/to/site-packages/conclave/server.py"],
       "enabled": true,
+      "timeout": 3660000,
       "environment": {
         "CONCLAVE_HOME": "/abs/path/conclave_data",
         "CONCLAVE_AGENT_ID": "{env:CONCLAVE_AGENT_ID}",
@@ -355,7 +358,7 @@ Conclave handles this in five ways. The first two are structural and do not depe
 
 1. **The adapter enforces sleep.** `wait_for_work` is the "go to sleep" button. As soon as it answers "idle", the OpenCode plugin aborts the session turn (`session.abort`), so the model stops running, and the plugin starts listening. The agent is woken up with the next event. Small models like calling tools, so the instruction is a tool call rather than "stop".
 2. **Tools an agent may not use are hidden.** `close_project` is only shown to the chief. Before this, workers kept trying it after the closing message, even when told not to.
-3. **`CONCLAVE_WAIT_TOOL=instant` for clients with an adapter.** The tool stays available as a safe "do nothing" move, and it answers at once with "nothing to do, end your turn". After 3 "nothing to do" answers in a row, it blocks before answering, for `timeout_seconds` the first time and then twice as long on each further call (50 s, 100 s, 200 s and so on), up to `idle_timeout_minutes`. A model that ignores the hint and keeps calling drops from about one call per second to a few calls per hour. The count goes back to zero when `wait_for_work` returns events, and when the agent changes something (`update_task`, `delegate_task`, `send_message`, `write_shared_workspace`, `close_project`). The second case matters with an adapter, because the adapter delivers the events and `wait_for_work` never sees them. Without it, a worker that had been idle once was braked after its next task too. A long block can exceed a client's own tool-call timeout. The model then gets an error instead of an answer. OpenCode seems to cut tool calls at about 60 seconds, and the plugin does not put the agent to sleep on an error, so a model that keeps looping then costs one turn per minute.
+3. **`CONCLAVE_WAIT_TOOL=instant` for clients with an adapter.** The tool stays available as a safe "do nothing" move, and it answers at once with "nothing to do, end your turn". After 3 "nothing to do" answers in a row, it blocks before answering, for `timeout_seconds` the first time and then twice as long on each further call (50 s, 100 s, 200 s and so on), up to `idle_timeout_minutes`. A model that ignores the hint and keeps calling drops from about one call per second to a few calls per hour. The count goes back to zero when `wait_for_work` returns events, and when the agent changes something (`update_task`, `delegate_task`, `send_message`, `write_shared_workspace`, `close_project`). The second case matters with an adapter, because the adapter delivers the events and `wait_for_work` never sees them. Without it, a worker that had been idle once was braked after its next task too. A long block can exceed a client's own tool-call timeout. The model then gets an error instead of an answer. OpenCode 1.19.6 cuts MCP tool calls at 60 seconds, which used to cost a looping model one turn per minute. Now the server sends progress notifications while it blocks, `init` raises OpenCode's timeout for Conclave, and the plugin puts the agent to sleep when `wait_for_work` times out anyway.
 4. **`info` messages never wake anyone.** Only `question`, `review_request` and `contradiction` do, along with the server's own `task`, `review_request`, `review_result`, `approved`, `failed`, `escalation` and `closed` notices.
 5. **The prompts, server instructions and closing event all say the same thing.** "Whenever you have nothing (left) to do, call wait_for_work to go to sleep. Never invent a job id."
 

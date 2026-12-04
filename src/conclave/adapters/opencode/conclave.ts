@@ -1,4 +1,5 @@
 import type { Plugin } from "@opencode-ai/plugin"
+import type { Part } from "@opencode-ai/sdk"
 import { relative, resolve, basename, isAbsolute } from "node:path"
 
 // Wakes this OpenCode session whenever Conclave has events for CONCLAVE_AGENT_ID.
@@ -75,6 +76,28 @@ export const Conclave: Plugin = async ({ client, directory }) => {
     }
   }
 
+  // End the agent's turn for real (sleep), then listen for its next events.
+  const sleepThenListen = async (sessionID: string) => {
+    try {
+      const res = await client.session.abort({ path: { id: sessionID } })
+      log("info", `put ${agent} to sleep: abort ${res.error ? "failed " + JSON.stringify(res.error) : "ok"}`)
+    } catch (err) {
+      notify("error", `could not put ${agent} to sleep: ${err}`, 30000)
+    }
+    if (!waiting) void listen(sessionID)
+  }
+
+  // OpenCode cuts an MCP call that runs too long and reports an error instead of the answer: treat it as idle.
+  // Each call is handled once, so a repeated update cannot abort a turn that started after the wake-up.
+  const timedOutCalls = new Set<string>()
+  const onPartUpdated = async (part: Part) => {
+    if (part.type !== "tool" || !part.tool.endsWith("wait_for_work") || timedOutCalls.has(part.callID)) return
+    if (part.state.status !== "error" || !/timed out/i.test(part.state.error)) return
+    timedOutCalls.add(part.callID)
+    log("info", `${part.tool} timed out (${part.state.error}): treating it as idle`)
+    await sleepThenListen(part.sessionID)
+  }
+
   return {
     // Reports go through write_shared_workspace, never the client's own file tools (same rule as `conclave guard`).
     "tool.execute.before": async (input, output) => {
@@ -88,6 +111,7 @@ export const Conclave: Plugin = async ({ client, directory }) => {
       }
     },
     event: async ({ event }) => {
+      if (event.type === "message.part.updated") return onPartUpdated(event.properties.part)
       if (event.type !== "session.idle" || waiting) return
       const sessionID = event.properties.sessionID
       const session = await client.session.get({ path: { id: sessionID } })
@@ -100,13 +124,7 @@ export const Conclave: Plugin = async ({ client, directory }) => {
       const idle = isIdle(output)
       log("info", `after ${input.tool}: idle=${idle} output=${describe(output)}`)
       if (!idle) return
-      try {
-        const res = await client.session.abort({ path: { id: input.sessionID } })
-        log("info", `put ${agent} to sleep: abort ${res.error ? "failed " + JSON.stringify(res.error) : "ok"}`)
-      } catch (err) {
-        notify("error", `could not put ${agent} to sleep: ${err}`, 30000)
-      }
-      if (!waiting) void listen(input.sessionID)
+      await sleepThenListen(input.sessionID)
     },
   }
 }
